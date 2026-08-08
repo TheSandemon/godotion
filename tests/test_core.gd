@@ -21,6 +21,12 @@ func _initialize() -> void:
 	_test_timeline_time()
 	_test_null_holes()
 	_test_key_removal()
+	_test_track_offset()
+	_test_solo_and_enable()
+	_test_markers()
+	_test_loop_region()
+	_test_easing_presets()
+	_test_track_reorder()
 	_test_player_applies_to_scene()
 
 	print("")
@@ -296,6 +302,195 @@ func _test_key_removal() -> void:
 	watched.changed.connect(func() -> void: notified[0] = true)
 	watched.remove_key(key)
 	_check(notified[0], "removal emits changed")
+
+
+## Staggering: `time_offset` shifts a track in time without moving its keys, so
+## many identical tracks can be fanned out.
+func _test_track_offset() -> void:
+	var track := MotionTrack.new()
+	track.property = "position:x"
+	track.set_key(0.0, 0.0)
+	track.set_key(1.0, 100.0)
+
+	_close(track.sample(0.5), 50.0, "no offset samples normally")
+	_close(track.get_length(), 1.0, "no offset length")
+
+	track.time_offset = 0.5
+	_close(track.sample(0.5), 0.0, "offset delays the start")
+	_close(track.sample(1.0), 50.0, "offset shifts the midpoint")
+	_close(track.sample(1.5), 100.0, "offset shifts the end")
+	_close(track.get_length(), 1.5, "length includes the offset")
+
+	# A negative offset pulls the track earlier and must still clamp cleanly.
+	track.time_offset = -0.5
+	_close(track.sample(0.0), 50.0, "negative offset advances the track")
+	_close(track.sample(0.5), 100.0, "negative offset reaches the end early")
+
+	# Keys themselves must be untouched by offsetting.
+	_close(track.get_valid_keys()[0].time, 0.0, "offset does not move keys")
+	_close(track.get_valid_keys()[1].time, 1.0, "offset does not move keys (2)")
+
+	# Curve-editability and range reporting drive the curve view.
+	_check(track.is_curve_editable(), "float track is curve editable")
+	_check(track.get_value_range() == Vector2(0.0, 100.0), "value range spans the keys")
+	var vec := MotionTrack.new()
+	vec.set_key(0.0, Vector2.ZERO)
+	_check(not vec.is_curve_editable(), "vector track is not curve editable")
+	_check(MotionTrack.new().get_value_range() == Vector2.ZERO, "empty track has no range")
+
+
+## Solo beats enable, matching every mixer the user has ever touched.
+func _test_solo_and_enable() -> void:
+	var timeline := MotionTimeline.new()
+	var a := timeline.get_or_create_track(NodePath("A"), "position:x")
+	var b := timeline.get_or_create_track(NodePath("B"), "position:x")
+	var c := timeline.get_or_create_track(NodePath("C"), "position:x")
+
+	_check(not timeline.has_solo(), "nothing soloed by default")
+	_check(timeline.get_active_tracks().size() == 3, "all enabled tracks are active")
+
+	b.enabled = false
+	_check(timeline.get_active_tracks().size() == 2, "disabled track drops out")
+
+	c.solo = true
+	_check(timeline.has_solo(), "solo is detected")
+	var active := timeline.get_active_tracks()
+	_check(active.size() == 1 and active[0] == c, "solo wins over enabled")
+
+	# A soloed but disabled track still plays — solo is an override, not a filter.
+	c.enabled = false
+	_check(timeline.get_active_tracks().size() == 1, "solo overrides its own enable flag")
+
+	a.solo = true
+	_check(timeline.get_active_tracks().size() == 2, "multiple solos accumulate")
+
+	# Clearing every solo restores the enable-based set.
+	a.solo = false
+	c.solo = false
+	_check(timeline.get_active_tracks().size() == 1, "clearing solo restores enable")
+
+	# Property-less tracks are never active; they have nothing to write.
+	var blank := MotionTrack.new()
+	timeline.add_track(blank)
+	blank.enabled = true
+	_check(not timeline.get_active_tracks().has(blank), "property-less track is inactive")
+
+
+func _test_markers() -> void:
+	var timeline := MotionTimeline.new()
+	var late := MotionMarker.new()
+	late.name = "End"
+	late.time = 2.0
+	var early := MotionMarker.new()
+	early.name = "Start"
+	early.time = 0.5
+
+	timeline.add_marker(late)
+	timeline.add_marker(early)
+	_check(timeline.get_valid_markers().size() == 2, "markers are stored")
+	_check(timeline.get_valid_markers()[0] == early, "markers sort by time")
+
+	_check(timeline.get_marker_at(0.5) == early, "marker lookup by time")
+	_check(timeline.get_marker_at(1.0) == null, "no marker at an empty time")
+
+	# Moving a marker must re-sort on the next mutation, not corrupt the order.
+	early.time = 3.0
+	timeline.sort_markers()
+	_check(timeline.get_valid_markers()[0] == late, "markers re-sort after a move")
+
+	_check(timeline.remove_marker(late), "marker removal reports success")
+	_check(timeline.get_valid_markers().size() == 1, "removed marker leaves the view")
+	_check(not timeline.remove_marker(late), "removing twice reports failure")
+
+	# Inspector holes must not crash the sort, same as tracks and keys.
+	var holed: Array[MotionMarker] = [null, early, null]
+	timeline.markers = holed
+	_check(timeline.get_valid_markers().size() == 1, "null markers filtered")
+
+	# Marker edits must propagate so the ruler repaints.
+	var notified := [false]
+	timeline.changed.connect(func() -> void: notified[0] = true)
+	early.name = "Renamed"
+	_check(notified[0], "marker edits propagate to the timeline")
+
+
+func _test_loop_region() -> void:
+	var timeline := MotionTimeline.new()
+	timeline.duration = 4.0
+
+	_check(timeline.get_play_range() == Vector2(0.0, 4.0), "default range is the duration")
+
+	timeline.loop_region_start = 1.0
+	timeline.loop_region_end = 3.0
+	_check(timeline.get_play_range() == Vector2(0.0, 4.0), "region ignored until enabled")
+
+	timeline.loop_region_enabled = true
+	_check(timeline.get_play_range() == Vector2(1.0, 3.0), "enabled region narrows the range")
+
+	timeline.loop_mode = MotionTimeline.LoopMode.NONE
+	_close(timeline.wrap_time(0.0), 1.0, "clamping respects the region start")
+	_close(timeline.wrap_time(9.0), 3.0, "clamping respects the region end")
+	_check(timeline.is_finished(3.0), "finishing respects the region end")
+	_check(not timeline.is_finished(2.0), "not finished inside the region")
+
+	timeline.loop_mode = MotionTimeline.LoopMode.LOOP
+	_close(timeline.wrap_time(1.5), 1.5, "looping inside the region is identity")
+	_close(timeline.wrap_time(3.5), 1.5, "looping wraps within the region")
+
+	timeline.loop_mode = MotionTimeline.LoopMode.PING_PONG
+	_close(timeline.wrap_time(2.0), 2.0, "ping-pong forward leg in region")
+	_close(timeline.wrap_time(4.0), 2.0, "ping-pong return leg in region")
+
+	# An inverted or empty region must degrade to the full duration, never to a
+	# zero-length range that would freeze playback.
+	timeline.loop_region_end = 0.5
+	_check(timeline.get_play_range() == Vector2(0.0, 4.0), "inverted region is ignored")
+
+
+func _test_easing_presets() -> void:
+	_check(MotionEasing.preset_names().size() > 0, "presets are listed")
+	for name in MotionEasing.preset_names():
+		var handles := MotionEasing.preset(name)
+		_check(handles.size() == 2, "preset '%s' has two handles" % name)
+		# Every preset must produce a curve that starts at 0, ends at 1 and never
+		# leaves a sane band — overshooting presets are allowed a margin.
+		var w0: float = MotionEasing.bezier_weight(handles[0], handles[1], 0.0)
+		var w1: float = MotionEasing.bezier_weight(handles[0], handles[1], 1.0)
+		_close(w0, 0.0, "preset '%s' starts at 0" % name, 0.01)
+		_close(w1, 1.0, "preset '%s' ends at 1" % name, 0.01)
+		var sane := true
+		for i in range(21):
+			var w: float = MotionEasing.bezier_weight(handles[0], handles[1], i / 20.0)
+			if w < -1.0 or w > 2.0:
+				sane = false
+		_check(sane, "preset '%s' stays in a sane band" % name)
+	_check(MotionEasing.preset("Nonexistent").is_empty(), "unknown preset returns empty")
+
+
+func _test_track_reorder() -> void:
+	var timeline := MotionTimeline.new()
+	var a := timeline.get_or_create_track(NodePath("A"), "position:x")
+	var b := timeline.get_or_create_track(NodePath("B"), "position:x")
+	var c := timeline.get_or_create_track(NodePath("C"), "position:x")
+
+	_check(timeline.move_track(0, 2), "move reports success")
+	_check(timeline.tracks[2] == a, "moved track lands at the target")
+	_check(timeline.tracks[0] == b and timeline.tracks[1] == c, "others shift up")
+	_check(timeline.get_valid_tracks()[2] == a, "the null-free view follows")
+
+	# Moving back must restore the original order exactly — this is the undo path.
+	_check(timeline.move_track(2, 0), "move back reports success")
+	_check(timeline.tracks[0] == a and timeline.tracks[1] == b and timeline.tracks[2] == c,
+		"move is its own inverse")
+
+	_check(not timeline.move_track(1, 1), "moving onto itself is a no-op")
+	_check(not timeline.move_track(-1, 0), "negative source rejected")
+	_check(not timeline.move_track(9, 0), "out-of-range source rejected")
+
+	# A drag past the end must clamp, not corrupt the array.
+	_check(timeline.move_track(0, 99), "past-the-end target clamps")
+	_check(timeline.tracks.size() == 3, "clamped move keeps every track")
+	_check(timeline.tracks[2] == a, "clamped move lands at the last slot")
 
 
 func _test_player_applies_to_scene() -> void:

@@ -11,7 +11,7 @@ extends EditorPlugin
 
 const TimelinePanel := preload("res://addons/godotion/editor/timeline_panel.gd")
 
-var _panel: VBoxContainer
+var _panel: TimelinePanel
 var _panel_button: Button
 
 
@@ -60,3 +60,37 @@ func _make_visible(visible: bool) -> void:
 		make_bottom_panel_item_visible(_panel)
 	elif _panel.get_timeline() == null:
 		hide_bottom_panel()
+
+
+## Editing shortcuts. Only fire while the panel is visible and actually has
+## focus, so Ctrl+C in the script editor is never stolen.
+func _shortcut_input(event: InputEvent) -> void:
+	if _panel == null or not _panel.is_visible_in_tree() or _panel.get_timeline() == null:
+		return
+	if not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	var focus := _panel.get_viewport().gui_get_focus_owner()
+	if focus == null or not _panel.is_ancestor_of(focus):
+		return
+
+	var handled := true
+	if event.is_command_or_control_pressed():
+		match event.keycode:
+			KEY_C: _panel.copy_keys()
+			KEY_X: _panel.cut_keys()
+			KEY_V: _panel.paste_keys()
+			KEY_D: _panel.duplicate_keys()
+			KEY_A:
+				if event.shift_pressed:
+					_panel.invert_selection()
+				else:
+					_panel.select_all_keys()
+			_: handled = false
+	else:
+		match event.keycode:
+			KEY_K: _panel.key_at_playhead()
+			KEY_SPACE: _panel.toggle_preview()
+			_: handled = false
+
+	if handled:
+		get_viewport().set_input_as_handled()

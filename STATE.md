@@ -9,14 +9,24 @@ Canonical handoff file. Append a dated entry when concluding a work session.
 - `addons/godotion/editor/godotion_theme.gd` intentionally has **no**
   `class_name` — it touches `EditorInterface` and must stay out of the global
   class table. Editor scripts `preload()` it instead.
-- The canvas (`timeline_canvas.gd`) never performs undoable mutations. It moves
-  keys live during a drag for feedback, then emits `keys_dragged` so
-  `timeline_panel.gd` can register a single symmetrical undo step
-  (`commit_action(false)` — the do side is already applied).
+- Neither canvas (`timeline_canvas.gd`, `curve_canvas.gd`) performs an undoable
+  mutation. They move keys and handles live during a drag for feedback, then
+  emit a gesture signal so `timeline_panel.gd` can register a single symmetrical
+  undo step (`commit_action(false)` — the do side is already applied).
+- Both canvases share one `timeline_view_state.gd`. Never duplicate zoom, pan,
+  playhead or selection into a canvas member; toggling views would lose it.
+- Any `preload`ed script without a `class_name` must be stored in a typed
+  member (`var view: ViewState`), never left bare. GDScript cannot infer `:=`
+  through an untyped dynamic member, and the errors surface far from the cause.
 - `MotionTrack.get_kind()` returns `int`, not the `Kind` enum: GDScript rejects
   casting a stored integer back into an enum type.
 - `MotionTrack.keys` must stay sorted by time. Use `add_key` / `set_key` /
-  `sort_keys` rather than mutating the array directly.
+  `sort_keys` rather than mutating the array directly. `sort_keys()` is also
+  what re-subscribes to key `changed` signals, so every mutator must call it.
+- `MotionTrack.sample()` applies `time_offset` itself. Callers pass timeline
+  time and must not pre-subtract it; key times are track-local.
+- Which tracks are live is `MotionTimeline.get_active_tracks()` (solo beats
+  enable). Preview and runtime must both go through it or they will disagree.
 
 ## Environment
 
@@ -108,17 +118,63 @@ Two related propagation gaps surfaced while fixing it:
 
 Suite is 92/92.
 
+## 2026-08-07 — v1.0.0
+
+Built the full editor. Design decisions and milestones are in
+`docs/superpowers/specs/2026-08-07-godotion-v1-design.md`.
+
+**Structure changed.** The editor layer was one 600-line panel and one 540-line
+canvas; v1 roughly triples the surface, so it split:
+
+- `timeline_view_state.gd` — zoom, pan, playhead, snap and selection, shared by
+  both views. This is the piece that makes the curve view possible without the
+  two canvases trying to mirror each other.
+- `curve_canvas.gd` — value graph. Draws curves by *sampling the track*, not by
+  re-deriving bezier maths, so the drawn curve cannot drift from playback.
+- `add_track_dialog.gd`, `key_clipboard.gd` — extracted whole.
+
+**Auto-key.** The user chose always-on (no armed Record button). The hazard is
+that preview writes `node ← key` while auto-key writes `key ← node`, so a naive
+implementation would overwrite the selected key on every scrub. Resolved by
+comparing against a baseline that is re-snapshotted after every preview apply,
+playhead move and selection change — only a difference *from the baseline*
+counts as a user edit. `_suppress_autokey` brackets the preview write itself.
+Undo actions use `MERGE_ENDS` so a continuous viewport drag is one step.
+
+**Traps hit, worth remembering:**
+
+- `var view` left untyped broke `:=` inference across both canvases — the same
+  `preload`-without-`class_name` trap already recorded above. Typing it as the
+  preloaded `ViewState` const fixed every error at once.
+- Four editor icon names guessed from Godot's own UI do not exist in 4.7
+  (`Rewind`, `FastForward`, `TrackBezier`, `BookmarkAdd`). `GodotionTheme.icon()`
+  used to substitute a generic Node glyph for unknown names, which silently
+  produced wrong-looking buttons. It now returns null and `_make_button` falls
+  back to text. Probe the theme with `has_icon` before using a name.
+- Adding a `class_name` (`MotionMarker`) requires a `--import` pass before
+  `--script` runs, or the global class table has not caught up and every
+  reference is a parse error.
+
+**Verification.** 195 headless core assertions, plus a 30-assertion editor probe
+covering keying, re-keying, auto-key (including that scrubbing does *not*
+corrupt a selected key), clipboard, select-all/invert, interp dropdown, presets,
+solo, lock-refuses-edits, time offset, reorder, delete, markers, loop region,
+curve toggle and handle dragging. Both green.
+
+**Deliberately not done:** restoring pre-preview poses on Stop. It was on the
+M4 list, but it directly conflicts with the always-on auto-key the user chose —
+Stop would undo edits auto-key had just captured. Stop still rewinds to 0 and
+applies, which is predictable. Revisit only if auto-key gains an armed mode.
+
 ### Next session should
 
-1. Pick up the v0.2 candidates: bezier handle editing on the canvas,
-   box-select, copy/paste keys, per-track time offset (stagger), and a
-   `MotionTimeline` inspector plugin for editing key values numerically.
-2. Consider auto-key: a record toggle that writes viewport changes onto the key
-   at the playhead. The re-key fix makes "pose, then press Key" work, which is
-   the AnimationPlayer workflow, but "select a key and move the object" is what
-   users reach for first and it still does nothing.
-3. Consider whether editor preview should restore pre-preview property values
-   on Stop. Right now `apply_at` writes straight into the edited scene, so
-   scrubbing then saving bakes the scrubbed pose into the `.tscn`. That is how
-   `AnimationPlayer` behaves without its own reset track, so it may be
-   intentional — but it surprised the probe run.
+1. Drive the panel by hand in a real editor. Everything is verified
+   programmatically, but no human has clicked a box-select, dragged a bezier
+   handle or reordered a track with a mouse. Layout and hit-zone ergonomics are
+   the untested part — the gutter now packs three 12px toggles plus an icon
+   into 248px.
+2. Consider onion-skinning and a ripple/time-scale edit for the selection. Those
+   are the obvious remaining motion-graphics gaps.
+3. `_process` on the panel runs every editor frame to poll auto-key. It early-
+   returns when nothing is selected, but if the editor ever feels sluggish with
+   a large timeline open, that poll is the first thing to look at.

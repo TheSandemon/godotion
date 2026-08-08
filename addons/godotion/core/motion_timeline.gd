@@ -45,8 +45,34 @@ enum LoopMode {
 		tracks = v
 		_rebuild_valid_tracks()
 
+## Named landmarks on the timeline. May contain [code]null[/code] holes for the
+## same inspector reason as [member tracks]; read via [method get_valid_markers].
+@export var markers: Array[MotionMarker] = []:
+	set(v):
+		markers = v
+		sort_markers()
+
+## Restricts preview and playback to a sub-range when [member loop_region_end]
+## is greater than [member loop_region_start]. Authoring aid; playback honours
+## it through [method wrap_time].
+@export var loop_region_start: float = 0.0:
+	set(v):
+		loop_region_start = maxf(0.0, v)
+		emit_changed()
+
+@export var loop_region_end: float = 0.0:
+	set(v):
+		loop_region_end = maxf(0.0, v)
+		emit_changed()
+
+@export var loop_region_enabled: bool = false:
+	set(v):
+		loop_region_enabled = v
+		emit_changed()
+
 ## Null-free view of [member tracks].
 var _valid_tracks: Array[MotionTrack] = []
+var _valid_markers: Array[MotionMarker] = []
 
 
 ## Null-free tracks. Always read through this rather than [member tracks].
@@ -71,6 +97,87 @@ func _on_track_changed() -> void:
 	emit_changed()
 
 
+## Null-free, time-sorted markers.
+func get_valid_markers() -> Array[MotionMarker]:
+	return _valid_markers
+
+
+## Keeps [member markers] ordered by time and refreshes the null-free view.
+func sort_markers() -> void:
+	markers.sort_custom(_compare_markers)
+	_valid_markers = []
+	for marker in markers:
+		if marker == null:
+			continue
+		_valid_markers.append(marker)
+		if not marker.changed.is_connected(_on_track_changed):
+			marker.changed.connect(_on_track_changed)
+	emit_changed()
+
+
+static func _compare_markers(a: MotionMarker, b: MotionMarker) -> bool:
+	if a == null:
+		return false
+	if b == null:
+		return true
+	return a.time < b.time
+
+
+func add_marker(marker: MotionMarker) -> int:
+	markers.append(marker)
+	sort_markers()
+	return markers.find(marker)
+
+
+func remove_marker(marker: MotionMarker) -> bool:
+	var idx := markers.find(marker)
+	if idx < 0:
+		return false
+	markers.remove_at(idx)
+	sort_markers()
+	return true
+
+
+## Nearest marker within [param epsilon] seconds of [param time], or null.
+func get_marker_at(time: float, epsilon: float = 0.0005) -> MotionMarker:
+	for marker in _valid_markers:
+		if absf(marker.time - time) <= epsilon:
+			return marker
+	return null
+
+
+## True when any track is soloed. While that holds, [MotionPlayer] applies only
+## soloed tracks — the standard mixer convention.
+func has_solo() -> bool:
+	for track in _valid_tracks:
+		if track.solo:
+			return true
+	return false
+
+
+## Tracks that should actually be written this frame, honouring solo and enable.
+func get_active_tracks() -> Array[MotionTrack]:
+	var soloing := has_solo()
+	var out: Array[MotionTrack] = []
+	for track in _valid_tracks:
+		if track.property.is_empty():
+			continue
+		if soloing:
+			if track.solo:
+				out.append(track)
+		elif track.enabled:
+			out.append(track)
+	return out
+
+
+## Effective playback range: the loop region when one is active, else the whole
+## authored duration.
+func get_play_range() -> Vector2:
+	if loop_region_enabled and loop_region_end > loop_region_start:
+		return Vector2(loop_region_start, minf(loop_region_end, duration))
+	return Vector2(0.0, duration)
+
+
 func add_track(track: MotionTrack) -> int:
 	tracks.append(track)
 	_rebuild_valid_tracks()
@@ -84,6 +191,22 @@ func remove_track(track: MotionTrack) -> bool:
 	tracks.remove_at(idx)
 	if track.changed.is_connected(_on_track_changed):
 		track.changed.disconnect(_on_track_changed)
+	_rebuild_valid_tracks()
+	return true
+
+
+## Moves a track within [member tracks]. Indices are into the raw array, holes
+## included, and are clamped rather than rejected so a drag past either end
+## lands sensibly.
+func move_track(from_index: int, to_index: int) -> bool:
+	if from_index < 0 or from_index >= tracks.size():
+		return false
+	var target := clampi(to_index, 0, tracks.size() - 1)
+	if target == from_index:
+		return false
+	var track := tracks[from_index]
+	tracks.remove_at(from_index)
+	tracks.insert(target, track)
 	_rebuild_valid_tracks()
 	return true
 
@@ -120,19 +243,25 @@ func snap_to_frame(time: float) -> float:
 	return roundf(time * float(fps)) / float(fps)
 
 
-## Maps a raw playback position onto the timeline according to [member loop_mode].
+## Maps a raw playback position onto the timeline according to [member loop_mode],
+## within the active play range (the loop region when one is set).
 func wrap_time(time: float) -> float:
 	if duration <= 0.0:
 		return 0.0
+	var range_ := get_play_range()
+	var start := range_.x
+	var span := range_.y - range_.x
+	if span <= 0.0:
+		return start
 	match loop_mode:
 		LoopMode.LOOP:
-			return fposmod(time, duration)
+			return start + fposmod(time - start, span)
 		LoopMode.PING_PONG:
-			var cycle := fposmod(time, duration * 2.0)
-			return cycle if cycle <= duration else duration * 2.0 - cycle
-	return clampf(time, 0.0, duration)
+			var cycle := fposmod(time - start, span * 2.0)
+			return start + (cycle if cycle <= span else span * 2.0 - cycle)
+	return clampf(time, start, range_.y)
 
 
 ## Returns [code]true[/code] once a non-looping timeline has run past its end.
 func is_finished(time: float) -> bool:
-	return loop_mode == LoopMode.NONE and time >= duration
+	return loop_mode == LoopMode.NONE and time >= get_play_range().y

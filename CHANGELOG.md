@@ -4,7 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] — 2026-08-07
+
+A complete timeline editor. The v0.1 scaffold could create keys but not edit
+them; this release closes that loop and fills in the rest of the surface.
+
+### Added
+
+- **Auto-key.** Selecting a key arms it: moving its node in the viewport writes
+  the new value onto the key. Capture is diff-based against a baseline that is
+  re-snapshotted after every preview write, so scrubbing past a selected key
+  never overwrites it. Continuous drags collapse into one undo step.
+- **Curve editor.** A view toggle swaps the dope sheet for a value graph with
+  draggable bezier handles. Curves are drawn by sampling the track, so the
+  picture cannot drift from what the runtime produces.
+- **Easing presets** — eleven CSS-style curves applied to the selected keys.
+- **Interpolation dropdown** acting on the selection, replacing the blind
+  double-click cycle as the discoverable path. Key glyphs now encode the mode,
+  so it is readable without clicking.
+- **Clipboard**: copy, cut, paste and duplicate keys. Paste preserves relative
+  timing by anchoring the earliest copied key to the playhead.
+- **Box select** by dragging empty lane space, plus select-all, invert, and
+  arrow-key nudging by one frame (ten with Shift).
+- **Track solo and lock.** Solo beats enable, resolved through a single
+  `get_active_tracks()` so preview and runtime cannot disagree. Locked tracks
+  play but refuse every edit.
+- **Per-track time offset** for staggering, applied inside `sample()` so every
+  caller staggers identically.
+- **Track reorder** by dragging the gutter, plus a context menu for offset,
+  duplicate, clear keys and delete.
+- **Markers** — named landmarks, draggable and renameable, readable at runtime
+  via `MotionTimeline.get_marker_at()`.
+- **Loop region** restricting playback to a sub-range, honoured by `wrap_time()`
+  and `is_finished()` so it applies at runtime too.
+- Frame stepping, go-to-start/end, a loop toggle for the preview, a
+  frames-vs-seconds ruler, a track filter box, and zoom-to-selection.
+- Keyboard shortcuts, scoped to the panel so they never steal from the script
+  editor.
+- `MotionMarker` resource.
+- Headless test suite (`tests/test_core.gd`) — 195 assertions with a CI-usable
+  exit code.
 
 ### Changed
 
@@ -13,15 +52,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   required a prior Scene dock selection and warned if you had none, with nothing
   on screen explaining why. A Scene dock selection still seeds the dialog when
   present, but is no longer required.
-
-### Added
-
-- Headless test suite (`tests/test_core.gd`) — 61 assertions over easing, the
-  bezier solver, track sampling, per-type interpolation, kind inference, loop
-  and ping-pong time wrapping, and scene application. CI-usable exit code.
+- The editor layer split into focused files: `timeline_view_state.gd` holds the
+  zoom, pan, playhead and selection shared by both views; the curve view, the
+  Add Track dialog and the clipboard each moved to their own script.
+- `GodotionTheme.icon()` returns null for an unknown name instead of
+  substituting a generic Node glyph. A wrong icon on a toolbar button reads as a
+  bug; a missing one just falls back to the button's text.
 
 ### Fixed
 
+- **Re-keying was impossible.** The Key button skipped any track that already
+  had a key at the playhead, so a second press was a silent no-op — and since
+  the panel exposed no other value-editing affordance, a key's value could never
+  be changed once created. Pressing Key now re-records the pose.
+- **`remove_key` left the sampling view stale.** A removed key kept drawing and
+  kept being sampled, breaking both the Delete button and the undo side of key
+  insertion.
+- **Key edits never repainted.** `MotionKey.value` had no setter and never
+  emitted `changed`, and `MotionTrack` never subscribed to its keys' `changed`
+  the way `MotionTimeline` does for its tracks.
+- **Save always failed for a built-in timeline.** Those carry a
+  `res://scene.tscn::Id` path, which `ResourceSaver` cannot write, so the
+  path-less check never reached its mark-scene-unsaved branch.
 - Null entries created by inspector array editing crashed the panel's draw loop
   every frame. `MotionTimeline` and `MotionTrack` now expose null-free views
   (`get_valid_tracks()` / `get_valid_keys()`) while the raw exported arrays keep
@@ -55,5 +107,6 @@ Initial scaffold. Verified against Godot 4.7-stable.
 - Add Track dialog that expands vector and color components into keyable paths.
 - Undo/redo coverage for every mutation via `EditorUndoRedoManager`.
 
-[Unreleased]: https://github.com/TheSandemon/godotion/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/TheSandemon/godotion/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/TheSandemon/godotion/releases/tag/v1.0.0
 [0.1.0]: https://github.com/TheSandemon/godotion/releases/tag/v0.1.0

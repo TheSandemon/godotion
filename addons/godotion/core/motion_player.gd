@@ -127,9 +127,9 @@ func apply_at(time: float) -> void:
 	if root == null:
 		return
 	var local_time := timeline.wrap_time(time)
-	for track in timeline.get_valid_tracks():
-		if not track.enabled or track.property.is_empty():
-			continue
+	# get_active_tracks resolves solo-over-enable, so the editor preview and the
+	# runtime cannot disagree about which tracks are live.
+	for track in timeline.get_active_tracks():
 		var value: Variant = track.sample(local_time)
 		if value == null:
 			continue

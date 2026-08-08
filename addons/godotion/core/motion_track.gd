@@ -39,6 +39,26 @@ enum Kind {
 		enabled = v
 		emit_changed()
 
+## Locked tracks are evaluated normally but refuse every edit made through the
+## editor — dragging, deleting, auto-key capture.
+@export var locked: bool = false:
+	set(v):
+		locked = v
+		emit_changed()
+
+## When any track in a timeline is soloed, only soloed tracks are applied.
+@export var solo: bool = false:
+	set(v):
+		solo = v
+		emit_changed()
+
+## Shifts this track in time without moving its keys, which is what staggering
+## a set of otherwise identical tracks needs. Positive values delay the track.
+@export var time_offset: float = 0.0:
+	set(v):
+		time_offset = v
+		emit_changed()
+
 ## Time-sorted keys. Prefer [method add_key] over mutating this directly so the
 ## ordering invariant holds.
 ##
@@ -175,15 +195,45 @@ func remove_key(key: MotionKey) -> bool:
 	return true
 
 
+## Last keyed time, in timeline space (so [member time_offset] is included).
 func get_length() -> float:
 	if _valid_keys.is_empty():
 		return 0.0
-	return _valid_keys[_valid_keys.size() - 1].time
+	return _valid_keys[_valid_keys.size() - 1].time + time_offset
+
+
+## Smallest and largest keyed value, used by the curve view to scale its
+## vertical axis. Returns [code]Vector2.ZERO[/code] for non-numeric tracks.
+func get_value_range() -> Vector2:
+	var low := INF
+	var high := -INF
+	for key in _valid_keys:
+		var v: Variant = key.value
+		if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
+			continue
+		low = minf(low, float(v))
+		high = maxf(high, float(v))
+	if low > high:
+		return Vector2.ZERO
+	return Vector2(low, high)
+
+
+## True when this track's value type can be drawn on the curve view.
+func is_curve_editable() -> bool:
+	for key in _valid_keys:
+		var t := typeof(key.value)
+		if t != TYPE_FLOAT and t != TYPE_INT:
+			return false
+	return not _valid_keys.is_empty()
 
 
 ## Samples the track. Returns [code]null[/code] when the track has no keys, so
 ## callers can distinguish "no opinion" from a keyed [code]0[/code].
+##
+## [param time] is timeline time; [member time_offset] is applied here so every
+## caller — player, preview and curve view — staggers identically.
 func sample(time: float) -> Variant:
+	time -= time_offset
 	if _valid_keys.is_empty():
 		return null
 	if _valid_keys.size() == 1 or time <= _valid_keys[0].time:

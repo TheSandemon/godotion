@@ -1,29 +1,43 @@
 @tool
 extends Control
 
-## The drawn timeline: gutter, ruler, track lanes, keys and playhead.
+## The dope sheet: gutter, ruler, track lanes, keys and playhead.
 ##
-## This Control owns hit-testing and drag gestures but never mutates the
-## timeline resource for anything undoable — it reports gestures upward via
-## signals so [code]timeline_panel.gd[/code] can wrap them in undo steps.
+## Owns hit-testing and drag gestures but never performs an undoable mutation —
+## it moves keys live during a drag for feedback, then reports the gesture so
+## [code]timeline_panel.gd[/code] can register a single symmetrical undo step.
+##
+## Viewport and selection state lives in the shared
+## [code]timeline_view_state.gd[/code] so the curve view stays in sync.
 
-signal playhead_moved(time: float)
-## Emitted once per completed drag, with parallel arrays describing the move.
 signal keys_dragged(tracks: Array, keys: Array, old_times: Array, new_times: Array)
-signal selection_changed()
 signal track_enable_toggled(track: MotionTrack, enabled: bool)
+signal track_solo_toggled(track: MotionTrack, solo: bool)
+signal track_lock_toggled(track: MotionTrack, locked: bool)
+signal tracks_reordered(track: MotionTrack, to_index: int)
 signal delete_requested()
 signal key_double_clicked(track: MotionTrack, key: MotionKey)
+signal track_context_requested(track: MotionTrack, at: Vector2)
+signal marker_moved(marker: MotionMarker, old_time: float, new_time: float)
+signal marker_double_clicked(marker: MotionMarker)
+signal loop_region_changed(start: float, end: float)
 
 const GodotionTheme := preload("res://addons/godotion/editor/godotion_theme.gd")
+## Typed as the preloaded script, not left bare: a `preload`ed script without a
+## `class_name` cannot be inferred through, so `:=` fails on every member access.
+const ViewState := preload("res://addons/godotion/editor/timeline_view_state.gd")
 
 const GUTTER_W := 248.0
 const RULER_H := 26.0
 const ROW_H := 26.0
 const ICON_SIZE := 16.0
 const KEY_RADIUS := 5.5
-const MIN_PPS := 8.0
-const MAX_PPS := 2000.0
+## Gutter hit zones, as x ranges.
+const TOGGLE_X := Vector2(8.0, 20.0)
+const SOLO_X := Vector2(24.0, 36.0)
+const LOCK_X := Vector2(40.0, 52.0)
+
+var view: ViewState
 
 var timeline: MotionTimeline:
 	set(v):
@@ -32,10 +46,8 @@ var timeline: MotionTimeline:
 		if timeline != null and timeline.changed.is_connected(queue_redraw):
 			timeline.changed.disconnect(queue_redraw)
 		timeline = v
-		# Repaint on any inspector-side edit to the timeline or its tracks.
 		if timeline != null:
 			timeline.changed.connect(queue_redraw)
-		clear_selection()
 		queue_redraw()
 
 ## Scene root used to resolve node paths for icon lookup.
@@ -44,29 +56,28 @@ var root_node: Node = null:
 		root_node = v
 		queue_redraw()
 
-var playhead: float = 0.0:
+## Tracks whose display name or property matches this are shown; empty shows all.
+var filter_text: String = "":
 	set(v):
-		playhead = maxf(0.0, v)
+		filter_text = v
 		queue_redraw()
 
-## Pixels per second. Drives horizontal zoom.
-var pixels_per_second: float = 120.0
-## Time at the left edge of the lane area.
-var pan_time: float = 0.0
-var v_offset: float = 0.0
-var snap_enabled: bool = true
-
-## Selected keys as an array of [code]{track, key}[/code] dictionaries.
-var _selection: Array[Dictionary] = []
 var _drag_mode := DragMode.NONE
 var _drag_origin := Vector2.ZERO
 var _drag_start_times: Array[float] = []
 var _drag_start_pan := 0.0
 var _drag_moved := false
+var _box_end := Vector2.ZERO
+var _box_additive := false
+var _drag_marker: MotionMarker = null
+var _drag_marker_start := 0.0
+var _drag_row_track: MotionTrack = null
+var _drag_row_to := -1
+var _region_edge := 0
 var _last_click_key: MotionKey = null
 var _last_click_msec := 0
 
-enum DragMode { NONE, SCRUB, KEYS, PAN }
+enum DragMode { NONE, SCRUB, KEYS, PAN, BOX, MARKER, ROW, REGION }
 
 
 func _ready() -> void:
@@ -78,71 +89,44 @@ func _ready() -> void:
 # -- coordinate helpers -------------------------------------------------------
 
 func time_to_x(t: float) -> float:
-	return GUTTER_W + (t - pan_time) * pixels_per_second
+	return view.time_to_x(t, GUTTER_W)
 
 
 func x_to_time(x: float) -> float:
-	return (x - GUTTER_W) / pixels_per_second + pan_time
+	return view.x_to_time(x, GUTTER_W)
 
 
 func row_y(index: int) -> float:
-	return RULER_H + index * ROW_H - v_offset
+	return RULER_H + index * ROW_H - view.v_offset
 
 
-## Rows map to the null-free track view, never to raw indices into
+## Rows map to the filtered, null-free track view — never to raw indices into
 ## [member MotionTimeline.tracks].
-func _rows() -> Array[MotionTrack]:
-	var empty: Array[MotionTrack] = []
-	return empty if timeline == null else timeline.get_valid_tracks()
+func rows() -> Array[MotionTrack]:
+	var out: Array[MotionTrack] = []
+	if timeline == null:
+		return out
+	for track in timeline.get_valid_tracks():
+		if _matches_filter(track):
+			out.append(track)
+	return out
 
 
-func _visible_track_count() -> int:
-	return _rows().size()
+func _matches_filter(track: MotionTrack) -> bool:
+	if filter_text.is_empty():
+		return true
+	var needle := filter_text.to_lower()
+	return track.get_display_name().to_lower().contains(needle) \
+		or track.property.to_lower().contains(needle) \
+		or String(track.node_path).to_lower().contains(needle)
 
 
-func _content_height() -> float:
-	return _visible_track_count() * ROW_H
+func content_height() -> float:
+	return rows().size() * ROW_H
 
 
-func _max_v_offset() -> float:
-	return maxf(0.0, _content_height() - (size.y - RULER_H))
-
-
-# -- selection ----------------------------------------------------------------
-
-func clear_selection() -> void:
-	if _selection.is_empty():
-		return
-	_selection.clear()
-	selection_changed.emit()
-	queue_redraw()
-
-
-func get_selection() -> Array[Dictionary]:
-	return _selection.duplicate()
-
-
-func _is_selected(key: MotionKey) -> bool:
-	for entry in _selection:
-		if entry["key"] == key:
-			return true
-	return false
-
-
-func select_key(track: MotionTrack, key: MotionKey, additive: bool) -> void:
-	if not additive:
-		_selection.clear()
-	elif _is_selected(key):
-		for i in range(_selection.size()):
-			if _selection[i]["key"] == key:
-				_selection.remove_at(i)
-				break
-		selection_changed.emit()
-		queue_redraw()
-		return
-	_selection.append({"track": track, "key": key})
-	selection_changed.emit()
-	queue_redraw()
+func max_v_offset() -> float:
+	return maxf(0.0, content_height() - (size.y - RULER_H))
 
 
 # -- drawing ------------------------------------------------------------------
@@ -165,21 +149,31 @@ func _draw() -> void:
 		return
 
 	_draw_lane_background(line_col)
-	_draw_ruler(font, fsize, text_col, line_col)
+	_draw_ruler(font, fsize, text_col, line_col, accent)
 	_draw_tracks(font, fsize, text_col, line_col)
 	_draw_gutter(font, fsize, text_col, gutter_bg, line_col)
+	_draw_box(accent)
 	_draw_playhead(font, fsize, accent)
 
 
 func _draw_lane_background(line_col: Color) -> void:
-	var lane_rect := Rect2(GUTTER_W, RULER_H, size.x - GUTTER_W, size.y - RULER_H)
-	# Shade the region beyond the authored duration so overruns are obvious.
+	var lane_h := size.y - RULER_H
+	# Shade beyond the authored duration so overruns are obvious.
 	var end_x := time_to_x(timeline.duration)
 	if end_x < size.x:
-		draw_rect(Rect2(maxf(end_x, GUTTER_W), RULER_H, size.x - maxf(end_x, GUTTER_W), lane_rect.size.y),
+		draw_rect(Rect2(maxf(end_x, GUTTER_W), RULER_H, size.x - maxf(end_x, GUTTER_W), lane_h),
 			Color(0, 0, 0, 0.18))
 
-	for i in range(_visible_track_count()):
+	# Shade outside the loop region, which reads as "this part will not play".
+	if timeline.loop_region_enabled and timeline.loop_region_end > timeline.loop_region_start:
+		var rs := time_to_x(timeline.loop_region_start)
+		var re := time_to_x(timeline.loop_region_end)
+		if rs > GUTTER_W:
+			draw_rect(Rect2(GUTTER_W, RULER_H, minf(rs, size.x) - GUTTER_W, lane_h), Color(0, 0, 0, 0.22))
+		if re < size.x:
+			draw_rect(Rect2(maxf(re, GUTTER_W), RULER_H, size.x - maxf(re, GUTTER_W), lane_h), Color(0, 0, 0, 0.22))
+
+	for i in range(rows().size()):
 		var y := row_y(i)
 		if y + ROW_H < RULER_H or y > size.y:
 			continue
@@ -188,13 +182,11 @@ func _draw_lane_background(line_col: Color) -> void:
 		draw_line(Vector2(GUTTER_W, y + ROW_H), Vector2(size.x, y + ROW_H), line_col, 1.0)
 
 
-## Draws time labels at a step chosen so ticks never crowd below ~64px apart.
-func _draw_ruler(font: Font, fsize: int, text_col: Color, line_col: Color) -> void:
+func _draw_ruler(font: Font, fsize: int, text_col: Color, line_col: Color, accent: Color) -> void:
 	draw_rect(Rect2(0, 0, size.x, RULER_H), GodotionTheme.color(&"dark_color_1", Color("15191e")))
 
 	var step := _pick_ruler_step()
-	var first := floorf(pan_time / step) * step
-	var t := first
+	var t := floorf(view.pan_time / step) * step
 	while true:
 		var x := time_to_x(t)
 		if x > size.x:
@@ -206,27 +198,66 @@ func _draw_ruler(font: Font, fsize: int, text_col: Color, line_col: Color) -> vo
 		t += step
 	draw_line(Vector2(0, RULER_H), Vector2(size.x, RULER_H), line_col, 1.0)
 
+	_draw_loop_region(accent)
+	_draw_markers(font, fsize, text_col)
+
+
+func _draw_loop_region(accent: Color) -> void:
+	if not timeline.loop_region_enabled or timeline.loop_region_end <= timeline.loop_region_start:
+		return
+	var rs := clampf(time_to_x(timeline.loop_region_start), GUTTER_W, size.x)
+	var re := clampf(time_to_x(timeline.loop_region_end), GUTTER_W, size.x)
+	draw_rect(Rect2(rs, 0, re - rs, 4), Color(accent, 0.8))
+	# Grab handles at each edge.
+	draw_rect(Rect2(rs - 2, 0, 4, RULER_H), Color(accent, 0.5))
+	draw_rect(Rect2(re - 2, 0, 4, RULER_H), Color(accent, 0.5))
+
+
+func _draw_markers(font: Font, fsize: int, text_col: Color) -> void:
+	for marker in timeline.get_valid_markers():
+		var x := time_to_x(marker.time)
+		if x < GUTTER_W or x > size.x:
+			continue
+		draw_line(Vector2(x, RULER_H), Vector2(x, size.y), Color(marker.color, 0.28), 1.0)
+		var flag := PackedVector2Array([
+			Vector2(x, RULER_H - 12), Vector2(x + 9, RULER_H - 9),
+			Vector2(x, RULER_H - 6),
+		])
+		draw_colored_polygon(flag, marker.color)
+		draw_string(font, Vector2(x + 12, RULER_H - 6), marker.name,
+			HORIZONTAL_ALIGNMENT_LEFT, 90, fsize - 3, Color(text_col, 0.8))
+
 
 func _pick_ruler_step() -> float:
-	const CANDIDATES := [1.0 / 60.0, 1.0 / 24.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0]
-	for candidate in CANDIDATES:
-		if candidate * pixels_per_second >= 64.0:
+	var frame := 1.0 / float(maxi(1, timeline.fps if timeline != null else 60))
+	var candidates := [frame, frame * 2.0, frame * 5.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0]
+	for candidate in candidates:
+		if candidate * view.pixels_per_second >= 64.0:
 			return candidate
-	return CANDIDATES[CANDIDATES.size() - 1]
+	return candidates[candidates.size() - 1]
 
 
 func _format_time(t: float) -> String:
-	if pixels_per_second > 400.0:
+	if timeline != null and show_frames:
+		return "%d" % roundi(t * float(timeline.fps))
+	if view.pixels_per_second > 400.0:
 		return "%.2fs" % t
 	if t >= 60.0:
 		return "%d:%05.2f" % [int(t / 60.0), fmod(t, 60.0)]
 	return "%.2fs" % t
 
 
+## Ruler labels as frame numbers rather than seconds.
+var show_frames: bool = false:
+	set(v):
+		show_frames = v
+		queue_redraw()
+
+
 func _draw_tracks(font: Font, fsize: int, text_col: Color, line_col: Color) -> void:
-	var rows := _rows()
-	for i in range(rows.size()):
-		var track: MotionTrack = rows[i]
+	var track_rows := rows()
+	for i in range(track_rows.size()):
+		var track: MotionTrack = track_rows[i]
 		var y := row_y(i)
 		if y + ROW_H < RULER_H or y > size.y:
 			continue
@@ -235,41 +266,67 @@ func _draw_tracks(font: Font, fsize: int, text_col: Color, line_col: Color) -> v
 			accent = Color(accent, 0.35)
 		var mid := y + ROW_H * 0.5
 
-		# Span bar between the first and last key.
+		# Span bar between the first and last key, in timeline space.
 		var track_keys := track.get_valid_keys()
 		if track_keys.size() > 1:
-			var x0 := time_to_x(track_keys[0].time)
-			var x1 := time_to_x(track_keys[track_keys.size() - 1].time)
+			var x0 := time_to_x(track_keys[0].time + track.time_offset)
+			var x1 := time_to_x(track_keys[track_keys.size() - 1].time + track.time_offset)
 			var from_x := maxf(x0, GUTTER_W)
 			var to_x := minf(x1, size.x)
 			if to_x > from_x:
 				draw_line(Vector2(from_x, mid), Vector2(to_x, mid), Color(accent, 0.45), 2.0)
 
 		for key in track_keys:
-			var x := time_to_x(key.time)
+			var x := time_to_x(key.time + track.time_offset)
 			if x < GUTTER_W - KEY_RADIUS or x > size.x + KEY_RADIUS:
 				continue
-			_draw_key(Vector2(x, mid), accent, _is_selected(key), key.interp)
+			_draw_key(Vector2(x, mid), accent, view.is_selected(key), key.interp)
+
+		# Drop indicator while reordering rows.
+		if _drag_mode == DragMode.ROW and _drag_row_to == i:
+			draw_line(Vector2(0, y), Vector2(size.x, y), Color(1, 1, 1, 0.7), 2.0)
 
 
+## Key glyphs encode interpolation, so the mode is readable without clicking:
+## square holds, diamond is linear, the eases lean, bezier is a circle.
 func _draw_key(center: Vector2, accent: Color, selected: bool, interp: int) -> void:
 	var r := KEY_RADIUS
-	var points := PackedVector2Array([
-		center + Vector2(0, -r),
-		center + Vector2(r, 0),
-		center + Vector2(0, r),
-		center + Vector2(-r, 0),
-	])
-	# Constant keys read as squares so hold segments are visible at a glance.
-	if interp == MotionKey.Interp.CONSTANT:
-		points = PackedVector2Array([
-			center + Vector2(-r, -r), center + Vector2(r, -r),
-			center + Vector2(r, r), center + Vector2(-r, r),
-		])
+	var outline_col := Color(1, 1, 1, 0.95) if selected else Color(0, 0, 0, 0.6)
+	if interp == MotionKey.Interp.BEZIER:
+		draw_circle(center, r, accent)
+		draw_arc(center, r, 0.0, TAU, 16, outline_col, 1.5)
+		return
+	var points: PackedVector2Array
+	match interp:
+		MotionKey.Interp.CONSTANT:
+			points = PackedVector2Array([
+				center + Vector2(-r, -r), center + Vector2(r, -r),
+				center + Vector2(r, r), center + Vector2(-r, r),
+			])
+		MotionKey.Interp.EASE_IN:
+			points = PackedVector2Array([
+				center + Vector2(-r, -r), center + Vector2(r, 0),
+				center + Vector2(-r, r),
+			])
+		MotionKey.Interp.EASE_OUT:
+			points = PackedVector2Array([
+				center + Vector2(r, -r), center + Vector2(-r, 0),
+				center + Vector2(r, r),
+			])
+		MotionKey.Interp.EASE_IN_OUT:
+			points = PackedVector2Array([
+				center + Vector2(0, -r), center + Vector2(r * 0.7, 0),
+				center + Vector2(0, r), center + Vector2(-r * 0.7, 0),
+			])
+		_:
+			points = PackedVector2Array([
+				center + Vector2(0, -r), center + Vector2(r, 0),
+				center + Vector2(0, r), center + Vector2(-r, 0),
+			])
 	draw_colored_polygon(points, accent)
 	var outline := points.duplicate()
 	outline.append(points[0])
-	draw_polyline(outline, Color(1, 1, 1, 0.9) if selected else Color(0, 0, 0, 0.6), 1.5)
+	draw_polyline(outline, outline_col, 1.5)
 
 
 func _draw_gutter(font: Font, fsize: int, text_col: Color, gutter_bg: Color, line_col: Color) -> void:
@@ -278,12 +335,9 @@ func _draw_gutter(font: Font, fsize: int, text_col: Color, gutter_bg: Color, lin
 	draw_string(font, Vector2(10, RULER_H - 8), "Tracks", HORIZONTAL_ALIGNMENT_LEFT, -1,
 		fsize - 2, Color(text_col, 0.55))
 
-	if timeline == null:
-		return
-
-	var rows := _rows()
-	for i in range(rows.size()):
-		var track: MotionTrack = rows[i]
+	var track_rows := rows()
+	for i in range(track_rows.size()):
+		var track: MotionTrack = track_rows[i]
 		var y := row_y(i)
 		if y + ROW_H < RULER_H or y > size.y:
 			continue
@@ -292,29 +346,53 @@ func _draw_gutter(font: Font, fsize: int, text_col: Color, gutter_bg: Color, lin
 
 		draw_rect(Rect2(0, y + 3, 3, ROW_H - 6), Color(accent, alpha))
 
-		# Enable toggle.
-		var toggle_rect := Rect2(8, y + (ROW_H - 12) * 0.5, 12, 12)
-		draw_rect(toggle_rect, Color(accent, 0.85 if track.enabled else 0.0))
-		draw_rect(toggle_rect, Color(accent, 0.85), false, 1.0)
+		var cy := y + (ROW_H - 12) * 0.5
+		# Enable (mute) toggle.
+		var toggle := Rect2(TOGGLE_X.x, cy, 12, 12)
+		draw_rect(toggle, Color(accent, 0.85 if track.enabled else 0.0))
+		draw_rect(toggle, Color(accent, 0.85), false, 1.0)
+		# Solo.
+		var solo := Rect2(SOLO_X.x, cy, 12, 12)
+		var solo_col := Color("f0c674")
+		draw_rect(solo, Color(solo_col, 0.9 if track.solo else 0.0))
+		draw_rect(solo, Color(solo_col, 0.7), false, 1.0)
+		draw_string(font, Vector2(SOLO_X.x + 3, cy + 10), "S", HORIZONTAL_ALIGNMENT_LEFT, -1,
+			fsize - 4, Color(0, 0, 0, 0.8) if track.solo else Color(solo_col, 0.7))
+		# Lock.
+		var lock := Rect2(LOCK_X.x, cy, 12, 12)
+		var lock_col := Color("e06c75")
+		draw_rect(lock, Color(lock_col, 0.9 if track.locked else 0.0))
+		draw_rect(lock, Color(lock_col, 0.7), false, 1.0)
+		draw_string(font, Vector2(LOCK_X.x + 3, cy + 10), "L", HORIZONTAL_ALIGNMENT_LEFT, -1,
+			fsize - 4, Color(0, 0, 0, 0.8) if track.locked else Color(lock_col, 0.7))
 
-		# Native class icon for the animated node.
 		var node := _resolve_track_node(track)
 		var icon := GodotionTheme.icon_for_node(node)
 		if icon != null:
-			draw_texture_rect(icon, Rect2(26, y + (ROW_H - ICON_SIZE) * 0.5, ICON_SIZE, ICON_SIZE),
+			draw_texture_rect(icon, Rect2(58, y + (ROW_H - ICON_SIZE) * 0.5, ICON_SIZE, ICON_SIZE),
 				false, Color(1, 1, 1, alpha))
 
-		var label := track.get_display_name()
-		draw_string(font, Vector2(48, y + ROW_H * 0.5 + 4), label,
-			HORIZONTAL_ALIGNMENT_LEFT, 108, fsize, Color(text_col, alpha))
-		draw_string(font, Vector2(160, y + ROW_H * 0.5 + 4), track.property,
+		draw_string(font, Vector2(80, y + ROW_H * 0.5 + 4), track.get_display_name(),
+			HORIZONTAL_ALIGNMENT_LEFT, 76, fsize, Color(text_col, alpha))
+		var prop := track.property
+		if not is_zero_approx(track.time_offset):
+			prop += "  %+.2fs" % track.time_offset
+		draw_string(font, Vector2(160, y + ROW_H * 0.5 + 4), prop,
 			HORIZONTAL_ALIGNMENT_LEFT, GUTTER_W - 166, fsize - 2, Color(accent, alpha))
 
 		draw_line(Vector2(0, y + ROW_H), Vector2(GUTTER_W, y + ROW_H), line_col, 1.0)
 
 
+func _draw_box(accent: Color) -> void:
+	if _drag_mode != DragMode.BOX:
+		return
+	var rect := _box_rect()
+	draw_rect(rect, Color(accent, 0.12))
+	draw_rect(rect, Color(accent, 0.7), false, 1.0)
+
+
 func _draw_playhead(font: Font, fsize: int, accent: Color) -> void:
-	var x := time_to_x(playhead)
+	var x := time_to_x(view.playhead)
 	if x < GUTTER_W or x > size.x:
 		return
 	draw_line(Vector2(x, 0), Vector2(x, size.y), accent, 1.0)
@@ -337,8 +415,8 @@ func _resolve_track_node(track: MotionTrack) -> Node:
 func _row_at(pos: Vector2) -> int:
 	if pos.y < RULER_H or timeline == null:
 		return -1
-	var index := int((pos.y + v_offset - RULER_H) / ROW_H)
-	if index < 0 or index >= _rows().size():
+	var index := int((pos.y + view.v_offset - RULER_H) / ROW_H)
+	if index < 0 or index >= rows().size():
 		return -1
 	return index
 
@@ -347,14 +425,14 @@ func _key_at(pos: Vector2) -> Dictionary:
 	var row := _row_at(pos)
 	if row < 0 or pos.x < GUTTER_W:
 		return {}
-	var track: MotionTrack = _rows()[row]
+	var track: MotionTrack = rows()[row]
 	var mid := row_y(row) + ROW_H * 0.5
 	if absf(pos.y - mid) > KEY_RADIUS + 3.0:
 		return {}
 	var best: MotionKey = null
 	var best_dist := KEY_RADIUS + 4.0
 	for key in track.get_valid_keys():
-		var dist := absf(time_to_x(key.time) - pos.x)
+		var dist := absf(time_to_x(key.time + track.time_offset) - pos.x)
 		if dist < best_dist:
 			best_dist = dist
 			best = key
@@ -363,9 +441,35 @@ func _key_at(pos: Vector2) -> Dictionary:
 	return {"track": track, "key": best}
 
 
+func _marker_at(pos: Vector2) -> MotionMarker:
+	if timeline == null or pos.y > RULER_H:
+		return null
+	for marker in timeline.get_valid_markers():
+		if absf(time_to_x(marker.time) - pos.x) <= 6.0:
+			return marker
+	return null
+
+
+## 1 for the region start edge, 2 for the end edge, 0 for neither.
+func _region_edge_at(pos: Vector2) -> int:
+	if timeline == null or not timeline.loop_region_enabled or pos.y > RULER_H:
+		return 0
+	if timeline.loop_region_end <= timeline.loop_region_start:
+		return 0
+	if absf(time_to_x(timeline.loop_region_start) - pos.x) <= 4.0:
+		return 1
+	if absf(time_to_x(timeline.loop_region_end) - pos.x) <= 4.0:
+		return 2
+	return 0
+
+
+func _box_rect() -> Rect2:
+	return Rect2(_drag_origin.min(_box_end), (_box_end - _drag_origin).abs())
+
+
 func get_track_at(pos: Vector2) -> MotionTrack:
 	var row := _row_at(pos)
-	return null if row < 0 else _rows()[row]
+	return null if row < 0 else rows()[row]
 
 
 # -- input --------------------------------------------------------------------
@@ -379,9 +483,47 @@ func _gui_input(event: InputEvent) -> void:
 	elif event is InputEventMouseMotion:
 		_handle_motion(event)
 	elif event is InputEventKey and event.pressed:
-		if event.keycode == KEY_DELETE:
+		_handle_key(event)
+
+
+func _handle_key(event: InputEventKey) -> void:
+	match event.keycode:
+		KEY_DELETE:
 			delete_requested.emit()
 			accept_event()
+		KEY_LEFT, KEY_RIGHT:
+			# Nudge by one frame, or ten with Shift.
+			if view.is_empty():
+				return
+			var step := 1.0 / float(timeline.fps)
+			if event.shift_pressed:
+				step *= 10.0
+			_nudge(step if event.keycode == KEY_RIGHT else -step)
+			accept_event()
+
+
+func _nudge(delta: float) -> void:
+	var selection := view.get_selection()
+	var tracks: Array = []
+	var keys: Array = []
+	var old_times: Array = []
+	var new_times: Array = []
+	for entry in selection:
+		var track: MotionTrack = entry["track"]
+		if track.locked:
+			continue
+		var key: MotionKey = entry["key"]
+		old_times.append(key.time)
+		key.time = maxf(0.0, key.time + delta)
+		tracks.append(track)
+		keys.append(key)
+		new_times.append(key.time)
+	if keys.is_empty():
+		return
+	for track in tracks:
+		(track as MotionTrack).sort_keys()
+	keys_dragged.emit(tracks, keys, old_times, new_times)
+	queue_redraw()
 
 
 func _handle_button(event: InputEventMouseButton) -> void:
@@ -392,11 +534,12 @@ func _handle_button(event: InputEventMouseButton) -> void:
 			return
 		var dir := 1.0 if event.button_index == MOUSE_BUTTON_WHEEL_UP else -1.0
 		if event.is_command_or_control_pressed():
-			_zoom_at(pos.x, 1.0 + dir * 0.15)
+			view.zoom_at(pos.x, 1.0 + dir * 0.15, GUTTER_W)
 		elif event.shift_pressed:
-			pan_time = maxf(0.0, pan_time - dir * (80.0 / pixels_per_second))
+			view.pan_time = maxf(0.0, view.pan_time - dir * (80.0 / view.pixels_per_second))
 		else:
-			v_offset = clampf(v_offset - dir * ROW_H * 2.0, 0.0, _max_v_offset())
+			view.v_offset = clampf(view.v_offset - dir * ROW_H * 2.0, 0.0, max_v_offset())
+		view.notify_view_changed()
 		queue_redraw()
 		accept_event()
 		return
@@ -404,8 +547,15 @@ func _handle_button(event: InputEventMouseButton) -> void:
 	if event.button_index == MOUSE_BUTTON_MIDDLE:
 		_drag_mode = DragMode.PAN if event.pressed else DragMode.NONE
 		_drag_origin = pos
-		_drag_start_pan = pan_time
+		_drag_start_pan = view.pan_time
 		accept_event()
+		return
+
+	if event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+		var track := get_track_at(pos)
+		if track != null and pos.x < GUTTER_W:
+			track_context_requested.emit(track, pos)
+			accept_event()
 		return
 
 	if event.button_index != MOUSE_BUTTON_LEFT:
@@ -418,32 +568,86 @@ func _handle_button(event: InputEventMouseButton) -> void:
 
 	grab_focus()
 
-	# Gutter: toggle enable, or select the whole track's keys.
 	if pos.x < GUTTER_W:
-		var row := _row_at(pos)
-		if row >= 0:
-			var track: MotionTrack = _rows()[row]
-			if pos.x >= 6.0 and pos.x <= 22.0:
-				track_enable_toggled.emit(track, not track.enabled)
-			else:
-				_selection.clear()
-				for key in track.get_valid_keys():
-					_selection.append({"track": track, "key": key})
-				selection_changed.emit()
-			queue_redraw()
-		accept_event()
+		_press_gutter(pos, event)
 		return
 
-	# Ruler: scrub.
 	if pos.y < RULER_H:
-		_drag_mode = DragMode.SCRUB
-		_set_playhead_from_x(pos.x)
+		_press_ruler(pos)
+		return
+
+	_press_lane(pos, event)
+
+
+func _press_gutter(pos: Vector2, event: InputEventMouseButton) -> void:
+	var row := _row_at(pos)
+	if row < 0:
+		accept_event()
+		return
+	var track: MotionTrack = rows()[row]
+	var cy := row_y(row) + (ROW_H - 12) * 0.5
+	var in_row := pos.y >= cy - 2 and pos.y <= cy + 14
+	if in_row and pos.x >= TOGGLE_X.x and pos.x <= TOGGLE_X.y:
+		track_enable_toggled.emit(track, not track.enabled)
+	elif in_row and pos.x >= SOLO_X.x and pos.x <= SOLO_X.y:
+		track_solo_toggled.emit(track, not track.solo)
+	elif in_row and pos.x >= LOCK_X.x and pos.x <= LOCK_X.y:
+		track_lock_toggled.emit(track, not track.locked)
+	else:
+		# Select the whole track's keys, and arm a reorder drag.
+		var entries: Array[Dictionary] = []
+		if event.shift_pressed:
+			entries = view.get_selection()
+		for key in track.get_valid_keys():
+			entries.append({"track": track, "key": key})
+		view.set_entries(entries)
+		_drag_mode = DragMode.ROW
+		_drag_origin = pos
+		_drag_row_track = track
+		_drag_row_to = row
+		_drag_moved = false
+	queue_redraw()
+	accept_event()
+
+
+func _press_ruler(pos: Vector2) -> void:
+	var edge := _region_edge_at(pos)
+	if edge != 0:
+		_drag_mode = DragMode.REGION
+		_region_edge = edge
 		accept_event()
 		return
 
+	var marker := _marker_at(pos)
+	if marker != null:
+		var now := Time.get_ticks_msec()
+		if marker == _drag_marker and now - _last_click_msec < 400:
+			marker_double_clicked.emit(marker)
+			_drag_marker = null
+			accept_event()
+			return
+		_last_click_msec = now
+		_drag_mode = DragMode.MARKER
+		_drag_marker = marker
+		_drag_marker_start = marker.time
+		accept_event()
+		return
+
+	_drag_mode = DragMode.SCRUB
+	_set_playhead_from_x(pos.x)
+	accept_event()
+
+
+func _press_lane(pos: Vector2, event: InputEventMouseButton) -> void:
 	var hit := _key_at(pos)
 	if hit.is_empty():
-		clear_selection()
+		# Empty lane space starts a box select rather than only clearing.
+		_drag_mode = DragMode.BOX
+		_drag_origin = pos
+		_box_end = pos
+		_box_additive = event.shift_pressed or event.is_command_or_control_pressed()
+		if not _box_additive:
+			view.clear()
 		accept_event()
 		return
 
@@ -456,8 +660,8 @@ func _handle_button(event: InputEventMouseButton) -> void:
 	_last_click_key = hit["key"]
 	_last_click_msec = now
 
-	if not _is_selected(hit["key"]):
-		select_key(hit["track"], hit["key"], event.shift_pressed)
+	if not view.is_selected(hit["key"]):
+		view.select(hit["track"], hit["key"], event.shift_pressed)
 	_begin_key_drag(pos)
 	accept_event()
 
@@ -468,24 +672,90 @@ func _handle_motion(event: InputEventMouseMotion) -> void:
 			_set_playhead_from_x(event.position.x)
 			accept_event()
 		DragMode.PAN:
-			pan_time = maxf(0.0, _drag_start_pan - (event.position.x - _drag_origin.x) / pixels_per_second)
-			v_offset = clampf(v_offset - event.relative.y, 0.0, _max_v_offset())
+			view.pan_time = maxf(0.0, _drag_start_pan - (event.position.x - _drag_origin.x) / view.pixels_per_second)
+			view.v_offset = clampf(view.v_offset - event.relative.y, 0.0, max_v_offset())
+			view.notify_view_changed()
 			queue_redraw()
 			accept_event()
 		DragMode.KEYS:
-			var delta := (event.position.x - _drag_origin.x) / pixels_per_second
-			if absf(event.position.x - _drag_origin.x) > 2.0:
-				_drag_moved = true
-			for i in range(_selection.size()):
-				var key: MotionKey = _selection[i]["key"]
-				var target := _drag_start_times[i] + delta
-				if snap_enabled and not event.ctrl_pressed:
-					target = timeline.snap_to_frame(target)
-				key.time = maxf(0.0, target)
-			for entry in _selection:
-				(entry["track"] as MotionTrack).sort_keys()
+			_drag_keys(event)
+			accept_event()
+		DragMode.BOX:
+			_box_end = event.position
+			_apply_box()
 			queue_redraw()
 			accept_event()
+		DragMode.MARKER:
+			var t := maxf(0.0, x_to_time(event.position.x))
+			if view.snap_enabled and not event.ctrl_pressed:
+				t = timeline.snap_to_frame(t)
+			_drag_marker.time = t
+			_drag_moved = true
+			queue_redraw()
+			accept_event()
+		DragMode.ROW:
+			var row := _row_at(event.position)
+			if row >= 0 and row != _drag_row_to:
+				_drag_row_to = row
+				_drag_moved = true
+				queue_redraw()
+			accept_event()
+		DragMode.REGION:
+			var rt := maxf(0.0, x_to_time(event.position.x))
+			if view.snap_enabled and not event.ctrl_pressed:
+				rt = timeline.snap_to_frame(rt)
+			if _region_edge == 1:
+				timeline.loop_region_start = minf(rt, timeline.loop_region_end - 0.01)
+			else:
+				timeline.loop_region_end = maxf(rt, timeline.loop_region_start + 0.01)
+			_drag_moved = true
+			queue_redraw()
+			accept_event()
+
+
+func _drag_keys(event: InputEventMouseMotion) -> void:
+	var delta := (event.position.x - _drag_origin.x) / view.pixels_per_second
+	if absf(event.position.x - _drag_origin.x) > 2.0:
+		_drag_moved = true
+	var selection := view.get_selection()
+	for i in range(selection.size()):
+		var track: MotionTrack = selection[i]["track"]
+		if track.locked:
+			continue
+		var key: MotionKey = selection[i]["key"]
+		var target := _drag_start_times[i] + delta
+		if view.snap_enabled and not event.ctrl_pressed:
+			# Snap in timeline space so an offset track still lands on frames.
+			target = timeline.snap_to_frame(target + track.time_offset) - track.time_offset
+		key.time = maxf(0.0, target)
+	for track in view.selected_tracks():
+		track.sort_keys()
+	queue_redraw()
+
+
+func _apply_box() -> void:
+	var rect := _box_rect()
+	var entries: Array[Dictionary] = []
+	if _box_additive:
+		entries = view.get_selection()
+	var track_rows := rows()
+	for i in range(track_rows.size()):
+		var track: MotionTrack = track_rows[i]
+		var mid := row_y(i) + ROW_H * 0.5
+		if mid < rect.position.y or mid > rect.end.y:
+			continue
+		for key in track.get_valid_keys():
+			var x := time_to_x(key.time + track.time_offset)
+			if x < rect.position.x or x > rect.end.x:
+				continue
+			var already := false
+			for entry in entries:
+				if entry["key"] == key:
+					already = true
+					break
+			if not already:
+				entries.append({"track": track, "key": key})
+	view.set_entries(entries)
 
 
 func _begin_key_drag(pos: Vector2) -> void:
@@ -493,44 +763,57 @@ func _begin_key_drag(pos: Vector2) -> void:
 	_drag_origin = pos
 	_drag_moved = false
 	_drag_start_times.clear()
-	for entry in _selection:
+	for entry in view.get_selection():
 		_drag_start_times.append((entry["key"] as MotionKey).time)
 
 
-## Ends the gesture. Key drags are reported as a single batch so the panel can
-## register one undo step for the whole move.
+## Ends the gesture. Key drags report as one batch so the panel can register a
+## single undo step for the whole move.
 func _finish_drag() -> void:
-	if _drag_mode == DragMode.KEYS and _drag_moved:
-		var tracks: Array = []
-		var keys: Array = []
-		var old_times: Array = []
-		var new_times: Array = []
-		for i in range(_selection.size()):
-			var key: MotionKey = _selection[i]["key"]
-			if is_equal_approx(key.time, _drag_start_times[i]):
-				continue
-			tracks.append(_selection[i]["track"])
-			keys.append(key)
-			old_times.append(_drag_start_times[i])
-			new_times.append(key.time)
-		if not keys.is_empty():
-			keys_dragged.emit(tracks, keys, old_times, new_times)
+	match _drag_mode:
+		DragMode.KEYS:
+			if _drag_moved:
+				_emit_key_move()
+		DragMode.MARKER:
+			if _drag_moved and _drag_marker != null:
+				marker_moved.emit(_drag_marker, _drag_marker_start, _drag_marker.time)
+				timeline.sort_markers()
+		DragMode.ROW:
+			if _drag_moved and _drag_row_track != null:
+				tracks_reordered.emit(_drag_row_track, _drag_row_to)
+		DragMode.REGION:
+			if _drag_moved:
+				loop_region_changed.emit(timeline.loop_region_start, timeline.loop_region_end)
 	_drag_mode = DragMode.NONE
 	_drag_moved = false
+	_drag_row_track = null
+	_drag_row_to = -1
+	queue_redraw()
+
+
+func _emit_key_move() -> void:
+	var tracks: Array = []
+	var keys: Array = []
+	var old_times: Array = []
+	var new_times: Array = []
+	var selection := view.get_selection()
+	for i in range(selection.size()):
+		var key: MotionKey = selection[i]["key"]
+		if i >= _drag_start_times.size() or is_equal_approx(key.time, _drag_start_times[i]):
+			continue
+		tracks.append(selection[i]["track"])
+		keys.append(key)
+		old_times.append(_drag_start_times[i])
+		new_times.append(key.time)
+	if not keys.is_empty():
+		keys_dragged.emit(tracks, keys, old_times, new_times)
 
 
 func _set_playhead_from_x(x: float) -> void:
 	var t := maxf(0.0, x_to_time(x))
-	if snap_enabled:
+	if view.snap_enabled:
 		t = timeline.snap_to_frame(t)
-	playhead = clampf(t, 0.0, timeline.duration)
-	playhead_moved.emit(playhead)
-
-
-func _zoom_at(anchor_x: float, factor: float) -> void:
-	var anchor_time := x_to_time(anchor_x)
-	pixels_per_second = clampf(pixels_per_second * factor, MIN_PPS, MAX_PPS)
-	pan_time = maxf(0.0, anchor_time - (anchor_x - GUTTER_W) / pixels_per_second)
+	view.playhead = clampf(t, 0.0, timeline.duration)
 
 
 ## Fits the authored duration to the visible lane width.
@@ -538,6 +821,29 @@ func zoom_to_fit() -> void:
 	if timeline == null:
 		return
 	var lane_w := maxf(64.0, size.x - GUTTER_W - 16.0)
-	pixels_per_second = clampf(lane_w / maxf(0.1, timeline.duration), MIN_PPS, MAX_PPS)
-	pan_time = 0.0
+	view.pixels_per_second = clampf(lane_w / maxf(0.1, timeline.duration), view.MIN_PPS, view.MAX_PPS)
+	view.pan_time = 0.0
+	view.notify_view_changed()
+	queue_redraw()
+
+
+## Fits the selected keys, or everything when nothing is selected.
+func zoom_to_selection() -> void:
+	if timeline == null:
+		return
+	var selection := view.get_selection()
+	if selection.size() < 2:
+		zoom_to_fit()
+		return
+	var low := INF
+	var high := -INF
+	for entry in selection:
+		var t: float = (entry["key"] as MotionKey).time + (entry["track"] as MotionTrack).time_offset
+		low = minf(low, t)
+		high = maxf(high, t)
+	var span := maxf(0.05, high - low)
+	var lane_w := maxf(64.0, size.x - GUTTER_W - 16.0)
+	view.pixels_per_second = clampf(lane_w / (span * 1.15), view.MIN_PPS, view.MAX_PPS)
+	view.pan_time = maxf(0.0, low - span * 0.075)
+	view.notify_view_changed()
 	queue_redraw()

@@ -1,26 +1,29 @@
 @tool
 extends VBoxContainer
 
-## Bottom-panel UI: toolbar + [code]timeline_canvas.gd[/code].
+## Bottom-panel UI: toolbar + dope sheet / curve view.
 ##
 ## Owns every mutation of the edited [MotionTimeline] so each one can be pushed
-## through [EditorUndoRedoManager]. The canvas only reports gestures.
+## through [EditorUndoRedoManager]. The canvases only report gestures.
 
 const TimelineCanvas := preload("res://addons/godotion/editor/timeline_canvas.gd")
+const CurveCanvas := preload("res://addons/godotion/editor/curve_canvas.gd")
+const AddTrackDialog := preload("res://addons/godotion/editor/add_track_dialog.gd")
+const ViewState := preload("res://addons/godotion/editor/timeline_view_state.gd")
+const KeyClipboard := preload("res://addons/godotion/editor/key_clipboard.gd")
 const GodotionTheme := preload("res://addons/godotion/editor/godotion_theme.gd")
 
-## Property types worth keyframing. Anything else is filtered out of the
-## Add Track picker because [MotionTrack] cannot interpolate it meaningfully.
-const ANIMATABLE_TYPES := [
-	TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_VECTOR2, TYPE_VECTOR3, TYPE_VECTOR4,
-	TYPE_COLOR, TYPE_QUATERNION, TYPE_TRANSFORM2D, TYPE_TRANSFORM3D,
-]
+## Context-menu ids for the track gutter.
+enum TrackMenu { DELETE, DUPLICATE, OFFSET, SELECT_KEYS, CLEAR_KEYS }
 
 var undo_redo: EditorUndoRedoManager
 
 var _player: MotionPlayer
 var _timeline: MotionTimeline
 var _canvas: TimelineCanvas
+var _curve: CurveCanvas
+var _view: ViewState
+var _clipboard: KeyClipboard
 
 var _play_button: Button
 var _stop_button: Button
@@ -28,25 +31,46 @@ var _key_button: Button
 var _add_track_button: Button
 var _delete_button: Button
 var _snap_button: Button
+var _loop_button: Button
+var _region_button: Button
+var _frames_button: Button
+var _curve_button: Button
 var _save_button: Button
+var _interp_picker: OptionButton
+var _preset_picker: OptionButton
 var _duration_spin: SpinBox
 var _fps_spin: SpinBox
+var _filter_edit: LineEdit
+var _time_label: Label
 var _title_label: Label
 
-var _add_dialog: ConfirmationDialog
-var _node_tree: Tree
-var _property_picker: OptionButton
-var _target_label: Label
+var _add_dialog: AddTrackDialog
+var _track_menu: PopupMenu
+var _offset_dialog: ConfirmationDialog
+var _offset_spin: SpinBox
+var _marker_dialog: ConfirmationDialog
+var _marker_edit: LineEdit
+var _menu_track: MotionTrack = null
+var _editing_marker: MotionMarker = null
 
 var _previewing := false
+## Baseline scene values for auto-key, keyed by track. Re-snapshotted whenever
+## the value could legitimately change without the user having edited anything.
+var _autokey_baseline: Dictionary = {}
+var _suppress_autokey := false
 
 
 func _ready() -> void:
-	custom_minimum_size = Vector2(0, 260)
+	custom_minimum_size = Vector2(0, 300)
+	_view = ViewState.new()
+	_clipboard = KeyClipboard.new()
+	_view.selection_changed.connect(_on_selection_changed)
+	_view.view_changed.connect(_on_view_changed)
+	_view.playhead_changed.connect(_on_playhead_moved)
 	_build_toolbar()
-	_build_canvas()
-	_build_add_dialog()
-	set_process(false)
+	_build_views()
+	_build_dialogs()
+	set_process(true)
 	_refresh_controls()
 
 
@@ -57,33 +81,75 @@ func _build_toolbar() -> void:
 	bar.add_theme_constant_override("separation", 4)
 	add_child(bar)
 
+	_make_button(bar, "|<", &"", "Go to start.").pressed.connect(_on_go_start)
+	_make_button(bar, "", &"ArrowLeft", "Step back one frame.").pressed.connect(func() -> void: _step_frame(-1))
 	_play_button = _make_button(bar, "Play", &"Play", "Preview the timeline in the editor viewport.")
 	_play_button.pressed.connect(_on_play_pressed)
+	_make_button(bar, "", &"ArrowRight", "Step forward one frame.").pressed.connect(func() -> void: _step_frame(1))
+	_make_button(bar, ">|", &"", "Go to end.").pressed.connect(_on_go_end)
 	_stop_button = _make_button(bar, "Stop", &"Stop", "Stop preview and rewind to 0.")
 	_stop_button.pressed.connect(_on_stop_pressed)
 
+	_loop_button = _make_button(bar, "", &"Loop", "Loop the editor preview.")
+	_loop_button.toggle_mode = true
+
 	bar.add_child(VSeparator.new())
 
-	_key_button = _make_button(bar, "Key", &"Key", "Key the playhead from each track's current scene value. Press again on an existing key to re-record it.")
+	_key_button = _make_button(bar, "Key", &"Key",
+		"Key the playhead from each track's current scene value. Press again on an existing key to re-record it.")
 	_key_button.pressed.connect(_on_key_pressed)
-	_add_track_button = _make_button(bar, "Add Track", &"Add", "Add a track for the selected scene node.")
+	_add_track_button = _make_button(bar, "Add Track", &"Add", "Add a track for a scene node.")
 	_add_track_button.pressed.connect(_on_add_track_pressed)
-	_delete_button = _make_button(bar, "Delete", &"Remove", "Delete the selected keys.")
+	_delete_button = _make_button(bar, "", &"Remove", "Delete the selected keys.")
 	_delete_button.pressed.connect(_on_delete_pressed)
+
+	bar.add_child(VSeparator.new())
+
+	_interp_picker = OptionButton.new()
+	_interp_picker.tooltip_text = "Interpolation of the selected keys."
+	_interp_picker.custom_minimum_size.x = 116
+	for name in ["Constant", "Linear", "Ease In", "Ease Out", "Ease In-Out", "Bezier"]:
+		_interp_picker.add_item(name)
+	_interp_picker.item_selected.connect(_on_interp_selected)
+	bar.add_child(_interp_picker)
+
+	_preset_picker = OptionButton.new()
+	_preset_picker.tooltip_text = "Apply an easing preset to the selected keys."
+	_preset_picker.custom_minimum_size.x = 116
+	_preset_picker.add_item("Preset…")
+	for name in MotionEasing.preset_names():
+		_preset_picker.add_item(name)
+	_preset_picker.item_selected.connect(_on_preset_selected)
+	bar.add_child(_preset_picker)
 
 	bar.add_child(VSeparator.new())
 
 	_snap_button = _make_button(bar, "Snap", &"SnapGrid", "Snap keys and the playhead to frames. Hold Ctrl to bypass.")
 	_snap_button.toggle_mode = true
 	_snap_button.button_pressed = true
-	_snap_button.toggled.connect(func(on: bool) -> void: _canvas.snap_enabled = on)
+	_snap_button.toggled.connect(func(on: bool) -> void: _view.snap_enabled = on)
 
-	var fit := _make_button(bar, "Fit", &"Zoom", "Zoom so the whole duration is visible.")
-	fit.pressed.connect(func() -> void: _canvas.zoom_to_fit())
+	_make_button(bar, "Fit", &"Zoom", "Zoom so the whole duration is visible.") \
+		.pressed.connect(func() -> void: _canvas.zoom_to_fit())
+	_make_button(bar, "", &"ZoomMore", "Zoom to the selected keys.") \
+		.pressed.connect(func() -> void: _canvas.zoom_to_selection())
+
+	_curve_button = _make_button(bar, "Curves", &"EditBezier", "Switch between the dope sheet and the value graph.")
+	_curve_button.toggle_mode = true
+	_curve_button.toggled.connect(_on_curve_toggled)
 
 	bar.add_child(VSeparator.new())
 
-	bar.add_child(_make_label("Duration"))
+	_make_button(bar, "", &"Marker", "Add a marker at the playhead.").pressed.connect(_on_add_marker)
+	_region_button = _make_button(bar, "Region", &"Loop", "Restrict playback to a loop region.")
+	_region_button.toggle_mode = true
+	_region_button.toggled.connect(_on_region_toggled)
+
+	var bar2 := HBoxContainer.new()
+	bar2.add_theme_constant_override("separation", 4)
+	add_child(bar2)
+
+	bar2.add_child(_make_label("Duration"))
 	_duration_spin = SpinBox.new()
 	_duration_spin.min_value = 0.1
 	_duration_spin.max_value = 3600.0
@@ -91,26 +157,42 @@ func _build_toolbar() -> void:
 	_duration_spin.suffix = "s"
 	_duration_spin.custom_minimum_size.x = 88
 	_duration_spin.value_changed.connect(_on_duration_changed)
-	bar.add_child(_duration_spin)
+	bar2.add_child(_duration_spin)
 
-	bar.add_child(_make_label("FPS"))
+	bar2.add_child(_make_label("FPS"))
 	_fps_spin = SpinBox.new()
 	_fps_spin.min_value = 1
 	_fps_spin.max_value = 240
 	_fps_spin.step = 1
 	_fps_spin.custom_minimum_size.x = 64
 	_fps_spin.value_changed.connect(_on_fps_changed)
-	bar.add_child(_fps_spin)
+	bar2.add_child(_fps_spin)
+
+	_frames_button = _make_button(bar2, "Frames", &"Time", "Show the ruler in frames instead of seconds.")
+	_frames_button.toggle_mode = true
+	_frames_button.toggled.connect(func(on: bool) -> void: _canvas.show_frames = on)
+
+	bar2.add_child(VSeparator.new())
+	bar2.add_child(_make_label("Filter"))
+	_filter_edit = LineEdit.new()
+	_filter_edit.placeholder_text = "Track or property…"
+	_filter_edit.custom_minimum_size.x = 160
+	_filter_edit.text_changed.connect(func(t: String) -> void: _canvas.filter_text = t)
+	bar2.add_child(_filter_edit)
+
+	_time_label = Label.new()
+	_time_label.custom_minimum_size.x = 132
+	bar2.add_child(_time_label)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	bar.add_child(spacer)
+	bar2.add_child(spacer)
 
 	_title_label = Label.new()
 	_title_label.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
-	bar.add_child(_title_label)
+	bar2.add_child(_title_label)
 
-	_save_button = _make_button(bar, "Save", &"Save", "Write the timeline resource to disk.")
+	_save_button = _make_button(bar2, "Save", &"Save", "Write the timeline resource to disk.")
 	_save_button.pressed.connect(_on_save_pressed)
 
 
@@ -119,9 +201,12 @@ func _make_button(parent: Node, text: String, icon_name: StringName, tooltip: St
 	button.text = text
 	button.tooltip_text = tooltip
 	button.focus_mode = Control.FOCUS_NONE
-	var icon := GodotionTheme.icon(icon_name)
+	var icon := GodotionTheme.icon(icon_name) if icon_name != &"" else null
 	if icon != null:
 		button.icon = icon
+	elif button.text.is_empty():
+		# Never leave a button with neither text nor icon — it would be invisible.
+		button.text = tooltip.get_slice(" ", 0)
 	parent.add_child(button)
 	return button
 
@@ -133,55 +218,76 @@ func _make_label(text: String) -> Label:
 	return label
 
 
-func _build_canvas() -> void:
+func _build_views() -> void:
 	_canvas = TimelineCanvas.new()
+	_canvas.view = _view
 	_canvas.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	add_child(_canvas)
 
-	_canvas.playhead_moved.connect(_on_playhead_moved)
 	_canvas.keys_dragged.connect(_on_keys_dragged)
-	_canvas.selection_changed.connect(_refresh_controls)
 	_canvas.track_enable_toggled.connect(_on_track_enable_toggled)
+	_canvas.track_solo_toggled.connect(_on_track_solo_toggled)
+	_canvas.track_lock_toggled.connect(_on_track_lock_toggled)
+	_canvas.tracks_reordered.connect(_on_tracks_reordered)
 	_canvas.delete_requested.connect(_on_delete_pressed)
 	_canvas.key_double_clicked.connect(_on_key_double_clicked)
+	_canvas.track_context_requested.connect(_on_track_context)
+	_canvas.marker_moved.connect(_on_marker_moved)
+	_canvas.marker_double_clicked.connect(_on_marker_double_clicked)
+	_canvas.loop_region_changed.connect(_on_loop_region_changed)
+
+	_curve = CurveCanvas.new()
+	_curve.view = _view
+	_curve.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_curve.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_curve.visible = false
+	add_child(_curve)
+
+	_curve.handles_dragged.connect(_on_handles_dragged)
+	_curve.keys_dragged.connect(_on_keys_dragged)
+	_curve.delete_requested.connect(_on_delete_pressed)
 
 
-## The dialog picks the node itself rather than depending on the Scene dock
-## selection — requiring an invisible prior selection was the single most
-## confusing thing about the first version.
-func _build_add_dialog() -> void:
-	_add_dialog = ConfirmationDialog.new()
-	_add_dialog.title = "Add Motion Track"
-	_add_dialog.ok_button_text = "Add Track"
-
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 6)
-
-	_target_label = Label.new()
-	_target_label.text = "Pick a node to animate. Ctrl-click for several."
-	_target_label.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
-	box.add_child(_target_label)
-
-	_node_tree = Tree.new()
-	_node_tree.select_mode = Tree.SELECT_MULTI
-	_node_tree.hide_root = false
-	_node_tree.custom_minimum_size = Vector2(380, 260)
-	_node_tree.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_node_tree.multi_selected.connect(_on_node_tree_multi_selected)
-	box.add_child(_node_tree)
-
-	var row := HBoxContainer.new()
-	row.add_child(_make_label("Property"))
-	_property_picker = OptionButton.new()
-	_property_picker.custom_minimum_size.x = 300
-	_property_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_child(_property_picker)
-	box.add_child(row)
-
-	_add_dialog.add_child(box)
-	_add_dialog.confirmed.connect(_on_add_dialog_confirmed)
+func _build_dialogs() -> void:
+	_add_dialog = AddTrackDialog.new()
+	_add_dialog.tracks_requested.connect(_on_tracks_requested)
 	add_child(_add_dialog)
+
+	_track_menu = PopupMenu.new()
+	_track_menu.add_item("Select Keys", TrackMenu.SELECT_KEYS)
+	_track_menu.add_item("Set Time Offset…", TrackMenu.OFFSET)
+	_track_menu.add_separator()
+	_track_menu.add_item("Duplicate Track", TrackMenu.DUPLICATE)
+	_track_menu.add_item("Clear Keys", TrackMenu.CLEAR_KEYS)
+	_track_menu.add_item("Delete Track", TrackMenu.DELETE)
+	_track_menu.id_pressed.connect(_on_track_menu)
+	add_child(_track_menu)
+
+	_offset_dialog = ConfirmationDialog.new()
+	_offset_dialog.title = "Track Time Offset"
+	var obox := VBoxContainer.new()
+	var olabel := Label.new()
+	olabel.text = "Shifts this track in time without moving its keys."
+	olabel.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
+	obox.add_child(olabel)
+	_offset_spin = SpinBox.new()
+	_offset_spin.min_value = -3600.0
+	_offset_spin.max_value = 3600.0
+	_offset_spin.step = 0.01
+	_offset_spin.suffix = "s"
+	obox.add_child(_offset_spin)
+	_offset_dialog.add_child(obox)
+	_offset_dialog.confirmed.connect(_on_offset_confirmed)
+	add_child(_offset_dialog)
+
+	_marker_dialog = ConfirmationDialog.new()
+	_marker_dialog.title = "Rename Marker"
+	_marker_edit = LineEdit.new()
+	_marker_edit.custom_minimum_size.x = 240
+	_marker_dialog.add_child(_marker_edit)
+	_marker_dialog.confirmed.connect(_on_marker_renamed)
+	add_child(_marker_dialog)
 
 
 # -- external API -------------------------------------------------------------
@@ -189,18 +295,18 @@ func _build_add_dialog() -> void:
 func edit_player(player: MotionPlayer) -> void:
 	_player = player
 	set_timeline(player.timeline if player != null else null)
-	_canvas.root_node = _resolve_root()
+	_bind_root()
 	_refresh_controls()
 
 
-## Binds a timeline that was selected directly (e.g. the sub-resource in the
-## inspector). Keeps the current player if the timeline belongs to it, so the
-## panel does not lose the root it needs to add tracks and read values.
+## Binds a timeline selected directly (e.g. the sub-resource in the inspector).
+## Keeps the current player if the timeline belongs to it, so the panel does not
+## lose the root it needs to add tracks and read values.
 func edit_timeline(timeline: MotionTimeline) -> void:
 	if _player == null or not is_instance_valid(_player) or _player.timeline != timeline:
 		_player = null
 	set_timeline(timeline)
-	_canvas.root_node = _resolve_root()
+	_bind_root()
 	_refresh_controls()
 
 
@@ -209,10 +315,14 @@ func set_timeline(timeline: MotionTimeline) -> void:
 		return
 	_timeline = timeline
 	_canvas.timeline = timeline
-	_canvas.root_node = _resolve_root()
+	_curve.timeline = timeline
+	_view.clear()
+	_autokey_baseline.clear()
+	_bind_root()
 	if timeline != null:
 		_duration_spin.set_value_no_signal(timeline.duration)
 		_fps_spin.set_value_no_signal(timeline.fps)
+		_region_button.set_pressed_no_signal(timeline.loop_region_enabled)
 		_canvas.zoom_to_fit()
 	_refresh_controls()
 
@@ -221,9 +331,22 @@ func get_timeline() -> MotionTimeline:
 	return _timeline
 
 
+## Shortcut entry points, called by [code]plugin.gd[/code].
+func key_at_playhead() -> void:
+	_on_key_pressed()
+
+
+func toggle_preview() -> void:
+	if not _play_button.disabled:
+		_on_play_pressed()
+
+
+func _bind_root() -> void:
+	_canvas.root_node = _resolve_root()
+
+
 ## The node that track paths are relative to. Falls back to the edited scene
-## root when no player is bound, so a timeline opened on its own is still
-## editable.
+## root when no player is bound, so a timeline opened on its own is editable.
 func _resolve_root() -> Node:
 	if _player == null or not is_instance_valid(_player):
 		return EditorInterface.get_edited_scene_root()
@@ -235,16 +358,25 @@ func _resolve_root() -> Node:
 
 func _refresh_controls() -> void:
 	var has_timeline := _timeline != null
-	var has_selection := has_timeline and not _canvas.get_selection().is_empty()
+	var has_selection := has_timeline and not _view.is_empty()
 	_play_button.disabled = not has_timeline or _player == null
 	_stop_button.disabled = _play_button.disabled
 	_key_button.disabled = not has_timeline or _timeline.get_valid_tracks().is_empty()
 	_add_track_button.disabled = not has_timeline
 	_delete_button.disabled = not has_selection
+	_interp_picker.disabled = not has_selection
+	_preset_picker.disabled = not has_selection
 	_duration_spin.editable = has_timeline
 	_fps_spin.editable = has_timeline
 	_save_button.disabled = not has_timeline
 	_play_button.text = "Pause" if _previewing else "Play"
+
+	if has_selection:
+		var key := _view.lone_key()
+		if key != null:
+			_interp_picker.select(key.interp)
+	_update_time_label()
+
 	if has_timeline:
 		var path := _timeline.resource_path
 		_title_label.text = "%s  ·  %s" % [_timeline.timeline_name, path if path != "" else "(built-in)"]
@@ -252,30 +384,74 @@ func _refresh_controls() -> void:
 		_title_label.text = ""
 
 
+func _update_time_label() -> void:
+	if _timeline == null:
+		_time_label.text = ""
+		return
+	var frame := roundi(_view.playhead * float(_timeline.fps))
+	_time_label.text = "%.3fs  ·  f%d  ·  %d sel" % [_view.playhead, frame, _view.selection_size()]
+
+
+# -- selection ----------------------------------------------------------------
+
+func _on_selection_changed() -> void:
+	_snapshot_autokey()
+	_refresh_controls()
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+	# Push the lone selected key into Godot's own inspector so every value type
+	# gets its native editor without us reimplementing one.
+	var key := _view.lone_key()
+	if key != null:
+		EditorInterface.edit_resource(key)
+
+
+func _on_view_changed() -> void:
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+func _on_curve_toggled(on: bool) -> void:
+	_canvas.visible = not on
+	_curve.visible = on
+	_curve.queue_redraw()
+
+
 # -- editor preview -----------------------------------------------------------
 
 func _process(delta: float) -> void:
-	if not _previewing or _timeline == null:
-		return
-	var t := _canvas.playhead + delta
-	if _timeline.is_finished(t):
-		_canvas.playhead = _timeline.duration
+	if _previewing and _timeline != null:
+		_advance_preview(delta)
+	_capture_autokey()
+
+
+func _advance_preview(delta: float) -> void:
+	var range_ := _timeline.get_play_range()
+	var t := _view.playhead + delta
+	if not _loop_button.button_pressed and _timeline.is_finished(t):
+		_view.playhead = range_.y
 		_apply_preview()
 		_set_previewing(false)
 		return
-	_canvas.playhead = _timeline.wrap_time(t)
+	_view.playhead = _timeline.wrap_time(t) if _loop_button.button_pressed else minf(t, range_.y)
 	_apply_preview()
 
 
 func _set_previewing(on: bool) -> void:
 	_previewing = on
-	set_process(on)
 	_refresh_controls()
 
 
 func _apply_preview() -> void:
-	if _player != null and is_instance_valid(_player):
-		_player.apply_at(_canvas.playhead)
+	if _player == null or not is_instance_valid(_player):
+		return
+	# Preview writes node <- key. Auto-key writes key <- node. Suppress capture
+	# across the write and re-snapshot after, or every scrub would look like a
+	# user edit and silently overwrite the selected key.
+	_suppress_autokey = true
+	_player.apply_at(_view.playhead)
+	_suppress_autokey = false
+	_snapshot_autokey()
 
 
 func _on_play_pressed() -> void:
@@ -284,12 +460,104 @@ func _on_play_pressed() -> void:
 
 func _on_stop_pressed() -> void:
 	_set_previewing(false)
-	_canvas.playhead = 0.0
+	_view.playhead = 0.0
+	_apply_preview()
+
+
+func _on_go_start() -> void:
+	_view.playhead = _timeline.get_play_range().x if _timeline != null else 0.0
+	_apply_preview()
+
+
+func _on_go_end() -> void:
+	if _timeline == null:
+		return
+	_view.playhead = _timeline.get_play_range().y
+	_apply_preview()
+
+
+func _step_frame(direction: int) -> void:
+	if _timeline == null:
+		return
+	var step := 1.0 / float(_timeline.fps)
+	_view.playhead = clampf(_view.playhead + step * direction, 0.0, _timeline.duration)
 	_apply_preview()
 
 
 func _on_playhead_moved(_time: float) -> void:
 	_apply_preview()
+	_update_time_label()
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+# -- auto-key -----------------------------------------------------------------
+
+## Records the current scene value of every selected key's track, so later
+## comparisons measure user edits rather than preview writes.
+func _snapshot_autokey() -> void:
+	_autokey_baseline.clear()
+	if _timeline == null:
+		return
+	var root := _resolve_root()
+	if root == null:
+		return
+	for track in _view.selected_tracks():
+		var value: Variant = _read_track_value(root, track)
+		if value != null:
+			_autokey_baseline[track] = value
+
+
+func _read_track_value(root: Node, track: MotionTrack) -> Variant:
+	if track.property.is_empty():
+		return null
+	var node: Node = root if track.node_path.is_empty() else root.get_node_or_null(track.node_path)
+	if node == null:
+		return null
+	return node.get_indexed(NodePath(track.property))
+
+
+## Always-on auto-key: while keys are selected, a change to the tracked property
+## that did not come from the preview is written onto those keys.
+func _capture_autokey() -> void:
+	if _suppress_autokey or _timeline == null or _view.is_empty() or undo_redo == null:
+		return
+	var root := _resolve_root()
+	if root == null:
+		return
+
+	var keys: Array = []
+	var olds: Array = []
+	var news: Array = []
+	for entry in _view.get_selection():
+		var track: MotionTrack = entry["track"]
+		if track.locked or not _autokey_baseline.has(track):
+			continue
+		var current: Variant = _read_track_value(root, track)
+		if current == null:
+			continue
+		var baseline: Variant = _autokey_baseline[track]
+		if typeof(current) == typeof(baseline) and current == baseline:
+			continue
+		var key: MotionKey = entry["key"]
+		if typeof(key.value) == typeof(current) and key.value == current:
+			continue
+		keys.append(key)
+		olds.append(key.value)
+		news.append(current)
+
+	if keys.is_empty():
+		return
+	# MERGE_ENDS collapses a continuous viewport drag into one undo step rather
+	# than one per frame.
+	undo_redo.create_action("Godotion: Auto-Key", UndoRedo.MERGE_ENDS)
+	for i in range(keys.size()):
+		undo_redo.add_do_property(keys[i], "value", news[i])
+		undo_redo.add_undo_property(keys[i], "value", olds[i])
+	undo_redo.commit_action()
+	_snapshot_autokey()
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
 
 
 # -- mutations (all undoable) -------------------------------------------------
@@ -297,10 +565,9 @@ func _on_playhead_moved(_time: float) -> void:
 func _on_duration_changed(value: float) -> void:
 	if _timeline == null or is_equal_approx(_timeline.duration, value):
 		return
-	var old := _timeline.duration
 	undo_redo.create_action("Godotion: Set Duration")
 	undo_redo.add_do_property(_timeline, "duration", value)
-	undo_redo.add_undo_property(_timeline, "duration", old)
+	undo_redo.add_undo_property(_timeline, "duration", _timeline.duration)
 	undo_redo.commit_action()
 	_canvas.queue_redraw()
 
@@ -308,18 +575,29 @@ func _on_duration_changed(value: float) -> void:
 func _on_fps_changed(value: float) -> void:
 	if _timeline == null or _timeline.fps == int(value):
 		return
-	var old := _timeline.fps
 	undo_redo.create_action("Godotion: Set FPS")
 	undo_redo.add_do_property(_timeline, "fps", int(value))
-	undo_redo.add_undo_property(_timeline, "fps", old)
+	undo_redo.add_undo_property(_timeline, "fps", _timeline.fps)
 	undo_redo.commit_action()
 	_canvas.queue_redraw()
 
 
 func _on_track_enable_toggled(track: MotionTrack, enabled: bool) -> void:
-	undo_redo.create_action("Godotion: Toggle Track")
-	undo_redo.add_do_property(track, "enabled", enabled)
-	undo_redo.add_undo_property(track, "enabled", not enabled)
+	_toggle_track_flag(track, "enabled", enabled, "Godotion: Toggle Track")
+
+
+func _on_track_solo_toggled(track: MotionTrack, solo: bool) -> void:
+	_toggle_track_flag(track, "solo", solo, "Godotion: Solo Track")
+
+
+func _on_track_lock_toggled(track: MotionTrack, locked: bool) -> void:
+	_toggle_track_flag(track, "locked", locked, "Godotion: Lock Track")
+
+
+func _toggle_track_flag(track: MotionTrack, property: String, value: bool, action: String) -> void:
+	undo_redo.create_action(action)
+	undo_redo.add_do_property(track, property, value)
+	undo_redo.add_undo_property(track, property, not value)
 	undo_redo.commit_action()
 	_canvas.queue_redraw()
 
@@ -336,6 +614,17 @@ func _on_keys_dragged(tracks: Array, keys: Array, old_times: Array, new_times: A
 		undo_redo.add_undo_method(track, "sort_keys")
 	undo_redo.commit_action(false)
 	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+func _on_handles_dragged(keys: Array, olds: Array, news: Array, incoming: bool) -> void:
+	var property := "in_handle" if incoming else "out_handle"
+	undo_redo.create_action("Godotion: Edit Handle")
+	for i in range(keys.size()):
+		undo_redo.add_do_property(keys[i], property, news[i])
+		undo_redo.add_undo_property(keys[i], property, olds[i])
+	undo_redo.commit_action(false)
+	_curve.queue_redraw()
 
 
 func _on_key_pressed() -> void:
@@ -345,27 +634,25 @@ func _on_key_pressed() -> void:
 	if root == null:
 		push_warning("Godotion: cannot key — no scene root resolved.")
 		return
-	var time: float = _timeline.snap_to_frame(_canvas.playhead)
+	var time: float = _timeline.snap_to_frame(_view.playhead)
 	var created: Array[MotionKey] = []
 	var owners: Array[MotionTrack] = []
-	# Re-keying an existing time records the current pose onto that key. Without
-	# this there is no way anywhere in the UI to change a key's value, and the
-	# button silently does nothing on the second press.
+	# Re-keying an existing time records the current pose onto that key, rather
+	# than silently doing nothing on the second press.
 	var updated: Array[MotionKey] = []
 	var old_values: Array = []
 	var new_values: Array = []
+
 	for track in _timeline.get_valid_tracks():
-		if not track.enabled or track.property.is_empty():
+		if not track.enabled or track.locked or track.property.is_empty():
 			continue
-		var node: Node = root if track.node_path.is_empty() else root.get_node_or_null(track.node_path)
-		if node == null:
-			continue
-		var value: Variant = node.get_indexed(NodePath(track.property))
+		var value: Variant = _read_track_value(root, track)
 		if value == null:
 			continue
-		var existing := track.find_key_at(time)
+		# Keys live in track-local time, so undo the offset before comparing.
+		var local_time := time - track.time_offset
+		var existing := track.find_key_at(local_time)
 		if existing != null:
-			# Skip untouched tracks so re-keying never stacks no-op undo steps.
 			if typeof(existing.value) == typeof(value) and existing.value == value:
 				continue
 			updated.append(existing)
@@ -373,7 +660,7 @@ func _on_key_pressed() -> void:
 			new_values.append(value)
 			continue
 		var key := MotionKey.new()
-		key.time = time
+		key.time = maxf(0.0, local_time)
 		key.value = value
 		created.append(key)
 		owners.append(track)
@@ -388,44 +675,313 @@ func _on_key_pressed() -> void:
 		undo_redo.add_do_property(updated[i], "value", new_values[i])
 		undo_redo.add_undo_property(updated[i], "value", old_values[i])
 	undo_redo.commit_action()
+	_snapshot_autokey()
 	_canvas.queue_redraw()
+	_curve.queue_redraw()
 
 
 func _on_delete_pressed() -> void:
-	var selection: Array[Dictionary] = _canvas.get_selection()
+	var selection := _view.get_selection()
 	if selection.is_empty():
 		return
 	undo_redo.create_action("Godotion: Delete Keys")
 	for entry in selection:
-		undo_redo.add_do_method(entry["track"], "remove_key", entry["key"])
-		undo_redo.add_undo_method(entry["track"], "add_key", entry["key"])
+		var track: MotionTrack = entry["track"]
+		if track.locked:
+			continue
+		undo_redo.add_do_method(track, "remove_key", entry["key"])
+		undo_redo.add_undo_method(track, "add_key", entry["key"])
 	undo_redo.commit_action()
-	_canvas.clear_selection()
+	_view.clear()
 	_canvas.queue_redraw()
+	_curve.queue_redraw()
 
 
 func _on_key_double_clicked(_track: MotionTrack, key: MotionKey) -> void:
-	# Cycle interpolation modes; the inspector remains available for handles.
+	# Cycle interpolation. The toolbar dropdown is the discoverable path; this
+	# stays as a shortcut for users who know it.
 	var next: int = (key.interp + 1) % MotionKey.Interp.size()
 	undo_redo.create_action("Godotion: Change Interpolation")
 	undo_redo.add_do_property(key, "interp", next)
 	undo_redo.add_undo_property(key, "interp", key.interp)
 	undo_redo.commit_action()
+	_refresh_controls()
 	_canvas.queue_redraw()
 
 
-func _on_save_pressed() -> void:
+func _on_interp_selected(index: int) -> void:
+	var selection := _view.get_selection()
+	if selection.is_empty():
+		return
+	undo_redo.create_action("Godotion: Set Interpolation")
+	for entry in selection:
+		if (entry["track"] as MotionTrack).locked:
+			continue
+		var key: MotionKey = entry["key"]
+		undo_redo.add_do_property(key, "interp", index)
+		undo_redo.add_undo_property(key, "interp", key.interp)
+	undo_redo.commit_action()
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+## Applies a preset to each selected key: switches it to BEZIER and sets its
+## outgoing handle plus the next key's incoming handle, which is the pair that
+## shapes the segment between them.
+func _on_preset_selected(index: int) -> void:
+	if index <= 0:
+		return
+	var name := _preset_picker.get_item_text(index)
+	var handles := MotionEasing.preset(name)
+	_preset_picker.select(0)
+	if handles.size() != 2:
+		return
+	var selection := _view.get_selection()
+	if selection.is_empty():
+		return
+
+	undo_redo.create_action("Godotion: Apply '%s'" % name)
+	for entry in selection:
+		var track: MotionTrack = entry["track"]
+		if track.locked:
+			continue
+		var key: MotionKey = entry["key"]
+		var keys := track.get_valid_keys()
+		var idx := keys.find(key)
+		if idx < 0 or idx == keys.size() - 1:
+			continue
+		undo_redo.add_do_property(key, "interp", MotionKey.Interp.BEZIER)
+		undo_redo.add_undo_property(key, "interp", key.interp)
+		undo_redo.add_do_property(key, "out_handle", handles[0])
+		undo_redo.add_undo_property(key, "out_handle", key.out_handle)
+		var next: MotionKey = keys[idx + 1]
+		undo_redo.add_do_property(next, "in_handle", handles[1])
+		undo_redo.add_undo_property(next, "in_handle", next.in_handle)
+	undo_redo.commit_action()
+	_refresh_controls()
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+# -- clipboard and selection commands -----------------------------------------
+
+func copy_keys() -> void:
+	_clipboard.copy(_view.get_selection())
+
+
+func cut_keys() -> void:
+	copy_keys()
+	_on_delete_pressed()
+
+
+func paste_keys() -> void:
+	if _timeline == null or _clipboard.is_empty():
+		return
+	var pasted := _clipboard.build_paste(_timeline, _timeline.snap_to_frame(_view.playhead))
+	if pasted.is_empty():
+		return
+	undo_redo.create_action("Godotion: Paste Keys")
+	for entry in pasted:
+		undo_redo.add_do_method(entry["track"], "add_key", entry["key"])
+		undo_redo.add_undo_method(entry["track"], "remove_key", entry["key"])
+	undo_redo.commit_action()
+	var entries: Array[Dictionary] = []
+	for entry in pasted:
+		entries.append(entry)
+	_view.set_entries(entries)
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+## Duplicates the selection in place, offset by one frame so the copies are
+## grabbable rather than hidden underneath the originals.
+func duplicate_keys() -> void:
+	var selection := _view.get_selection()
+	if selection.is_empty() or _timeline == null:
+		return
+	var step := 1.0 / float(_timeline.fps)
+	var made: Array[Dictionary] = []
+	for entry in selection:
+		var track: MotionTrack = entry["track"]
+		if track.locked:
+			continue
+		var copy := (entry["key"] as MotionKey).duplicate_key()
+		copy.time = maxf(0.0, copy.time + step)
+		made.append({"track": track, "key": copy})
+	if made.is_empty():
+		return
+	undo_redo.create_action("Godotion: Duplicate Keys")
+	for entry in made:
+		undo_redo.add_do_method(entry["track"], "add_key", entry["key"])
+		undo_redo.add_undo_method(entry["track"], "remove_key", entry["key"])
+	undo_redo.commit_action()
+	_view.set_entries(made)
+	_canvas.queue_redraw()
+
+
+func select_all_keys() -> void:
 	if _timeline == null:
 		return
-	# A built-in sub-resource is not path-less: it carries the owning scene's path
-	# with a "::id" suffix, which ResourceSaver cannot write to. It has to be
-	# saved by saving the scene instead.
-	if _timeline.resource_path.is_empty() or _timeline.resource_path.contains("::"):
-		EditorInterface.mark_scene_as_unsaved()
+	var entries: Array[Dictionary] = []
+	for track in _timeline.get_valid_tracks():
+		for key in track.get_valid_keys():
+			entries.append({"track": track, "key": key})
+	_view.set_entries(entries)
+
+
+func invert_selection() -> void:
+	if _timeline == null:
 		return
-	var err := ResourceSaver.save(_timeline, _timeline.resource_path)
-	if err != OK:
-		push_error("Godotion: failed to save '%s' (error %d)." % [_timeline.resource_path, err])
+	var entries: Array[Dictionary] = []
+	for track in _timeline.get_valid_tracks():
+		for key in track.get_valid_keys():
+			if not _view.is_selected(key):
+				entries.append({"track": track, "key": key})
+	_view.set_entries(entries)
+
+
+# -- markers and region -------------------------------------------------------
+
+func _on_add_marker() -> void:
+	if _timeline == null:
+		return
+	var time: float = _timeline.snap_to_frame(_view.playhead)
+	if _timeline.get_marker_at(time) != null:
+		return
+	var marker := MotionMarker.new()
+	marker.time = time
+	marker.name = "Marker %d" % (_timeline.get_valid_markers().size() + 1)
+	undo_redo.create_action("Godotion: Add Marker")
+	undo_redo.add_do_method(_timeline, "add_marker", marker)
+	undo_redo.add_undo_method(_timeline, "remove_marker", marker)
+	undo_redo.commit_action()
+	_canvas.queue_redraw()
+
+
+func _on_marker_moved(marker: MotionMarker, old_time: float, new_time: float) -> void:
+	undo_redo.create_action("Godotion: Move Marker")
+	undo_redo.add_do_property(marker, "time", new_time)
+	undo_redo.add_undo_property(marker, "time", old_time)
+	undo_redo.add_do_method(_timeline, "sort_markers")
+	undo_redo.add_undo_method(_timeline, "sort_markers")
+	undo_redo.commit_action(false)
+	_canvas.queue_redraw()
+
+
+func _on_marker_double_clicked(marker: MotionMarker) -> void:
+	_editing_marker = marker
+	_marker_edit.text = marker.name
+	_marker_dialog.popup_centered(Vector2i(320, 120))
+	_marker_edit.grab_focus()
+	_marker_edit.select_all()
+
+
+func _on_marker_renamed() -> void:
+	if _editing_marker == null:
+		return
+	undo_redo.create_action("Godotion: Rename Marker")
+	undo_redo.add_do_property(_editing_marker, "name", _marker_edit.text)
+	undo_redo.add_undo_property(_editing_marker, "name", _editing_marker.name)
+	undo_redo.commit_action()
+	_editing_marker = null
+	_canvas.queue_redraw()
+
+
+func _on_region_toggled(on: bool) -> void:
+	if _timeline == null:
+		return
+	undo_redo.create_action("Godotion: Toggle Loop Region")
+	undo_redo.add_do_property(_timeline, "loop_region_enabled", on)
+	undo_redo.add_undo_property(_timeline, "loop_region_enabled", _timeline.loop_region_enabled)
+	# A never-configured region would be zero-length and invisible; seed it to
+	# the middle half of the timeline so there is something to drag.
+	if on and _timeline.loop_region_end <= _timeline.loop_region_start:
+		undo_redo.add_do_property(_timeline, "loop_region_start", _timeline.duration * 0.25)
+		undo_redo.add_undo_property(_timeline, "loop_region_start", _timeline.loop_region_start)
+		undo_redo.add_do_property(_timeline, "loop_region_end", _timeline.duration * 0.75)
+		undo_redo.add_undo_property(_timeline, "loop_region_end", _timeline.loop_region_end)
+	undo_redo.commit_action()
+	_canvas.queue_redraw()
+
+
+func _on_loop_region_changed(start: float, end: float) -> void:
+	undo_redo.create_action("Godotion: Set Loop Region")
+	undo_redo.add_do_property(_timeline, "loop_region_start", start)
+	undo_redo.add_undo_property(_timeline, "loop_region_start", _timeline.loop_region_start)
+	undo_redo.add_do_property(_timeline, "loop_region_end", end)
+	undo_redo.add_undo_property(_timeline, "loop_region_end", _timeline.loop_region_end)
+	undo_redo.commit_action(false)
+	_canvas.queue_redraw()
+
+
+# -- track context menu -------------------------------------------------------
+
+func _on_track_context(track: MotionTrack, at: Vector2) -> void:
+	_menu_track = track
+	_track_menu.position = Vector2i(_canvas.get_screen_position() + at)
+	_track_menu.reset_size()
+	_track_menu.popup()
+
+
+func _on_track_menu(id: int) -> void:
+	if _menu_track == null or _timeline == null:
+		return
+	match id:
+		TrackMenu.SELECT_KEYS:
+			var entries: Array[Dictionary] = []
+			for key in _menu_track.get_valid_keys():
+				entries.append({"track": _menu_track, "key": key})
+			_view.set_entries(entries)
+		TrackMenu.OFFSET:
+			_offset_spin.set_value_no_signal(_menu_track.time_offset)
+			_offset_dialog.popup_centered(Vector2i(320, 140))
+		TrackMenu.DUPLICATE:
+			var copy := _menu_track.duplicate_track()
+			undo_redo.create_action("Godotion: Duplicate Track")
+			undo_redo.add_do_method(_timeline, "add_track", copy)
+			undo_redo.add_undo_method(_timeline, "remove_track", copy)
+			undo_redo.commit_action()
+		TrackMenu.CLEAR_KEYS:
+			var keys := _menu_track.get_valid_keys().duplicate()
+			if keys.is_empty():
+				return
+			undo_redo.create_action("Godotion: Clear Keys")
+			for key in keys:
+				undo_redo.add_do_method(_menu_track, "remove_key", key)
+				undo_redo.add_undo_method(_menu_track, "add_key", key)
+			undo_redo.commit_action()
+			_view.prune()
+		TrackMenu.DELETE:
+			undo_redo.create_action("Godotion: Delete Track")
+			undo_redo.add_do_method(_timeline, "remove_track", _menu_track)
+			undo_redo.add_undo_method(_timeline, "add_track", _menu_track)
+			undo_redo.commit_action()
+			_view.prune()
+	_refresh_controls()
+	_canvas.queue_redraw()
+
+
+func _on_offset_confirmed() -> void:
+	if _menu_track == null:
+		return
+	undo_redo.create_action("Godotion: Set Time Offset")
+	undo_redo.add_do_property(_menu_track, "time_offset", _offset_spin.value)
+	undo_redo.add_undo_property(_menu_track, "time_offset", _menu_track.time_offset)
+	undo_redo.commit_action()
+	_canvas.queue_redraw()
+
+
+func _on_tracks_reordered(track: MotionTrack, to_index: int) -> void:
+	if _timeline == null:
+		return
+	var from_index := _timeline.tracks.find(track)
+	if from_index < 0 or from_index == to_index:
+		return
+	undo_redo.create_action("Godotion: Reorder Tracks")
+	undo_redo.add_do_method(_timeline, "move_track", from_index, to_index)
+	undo_redo.add_undo_method(_timeline, "move_track", to_index, from_index)
+	undo_redo.commit_action()
+	_canvas.queue_redraw()
 
 
 # -- add track flow -----------------------------------------------------------
@@ -437,163 +993,24 @@ func _on_add_track_pressed() -> void:
 	if root == null:
 		push_warning("Godotion: no scene root to add tracks against. Open a scene, or set a valid root_node on the MotionPlayer.")
 		return
-
-	_node_tree.clear()
-	_populate_node_tree(root, null, root)
-
-	# Seed from the Scene dock selection as a convenience, but never require it.
 	var preselected: Array[Node] = []
 	for node in EditorInterface.get_selection().get_selected_nodes():
 		if node != _player and (node == root or root.is_ancestor_of(node)):
 			preselected.append(node)
-	if preselected.is_empty() and _node_tree.get_root() != null:
-		var first := _node_tree.get_root().get_first_child()
-		if first != null:
-			first.select(0)
-		else:
-			_node_tree.get_root().select(0)
-	else:
-		for node in preselected:
-			var item := _find_tree_item(root.get_path_to(node))
-			if item != null:
-				item.select(0)
-
-	_refresh_property_picker()
-	_add_dialog.popup_centered(Vector2i(460, 420))
+	_add_dialog.open(root, _player, preselected)
 
 
-## Mirrors the scene hierarchy under [param root], carrying each node's real
-## editor icon. The MotionPlayer itself is skipped — animating the thing driving
-## the animation is never what the user means.
-func _populate_node_tree(node: Node, parent: TreeItem, root: Node) -> void:
-	if node == _player:
-		return
-	var item := _node_tree.create_item(parent)
-	item.set_text(0, node.name)
-	item.set_metadata(0, root.get_path_to(node))
-	var icon := GodotionTheme.icon_for_node(node)
-	if icon != null:
-		item.set_icon(0, icon)
-	if node != root:
-		item.set_tooltip_text(0, String(root.get_path_to(node)))
-	for child in node.get_children():
-		_populate_node_tree(child, item, root)
-
-
-func _find_tree_item(path: NodePath, from: TreeItem = null) -> TreeItem:
-	var item := from if from != null else _node_tree.get_root()
-	if item == null:
-		return null
-	if item.get_metadata(0) == path:
-		return item
-	var child := item.get_first_child()
-	while child != null:
-		var found := _find_tree_item(path, child)
-		if found != null:
-			return found
-		child = child.get_next()
-	return null
-
-
-func _selected_tree_nodes() -> Array[Node]:
-	var out: Array[Node] = []
+func _on_tracks_requested(nodes: Array, property: String) -> void:
 	var root := _resolve_root()
-	if root == null:
-		return out
-	var item := _node_tree.get_next_selected(null)
-	while item != null:
-		var path: NodePath = item.get_metadata(0)
-		var node: Node = root if path.is_empty() else root.get_node_or_null(path)
-		if node != null:
-			out.append(node)
-		item = _node_tree.get_next_selected(item)
-	return out
-
-
-func _on_node_tree_multi_selected(_item: TreeItem, _column: int, _selected: bool) -> void:
-	_refresh_property_picker()
-
-
-## Rebuilds the property list from the first selected node, preserving the
-## current choice when the new node also exposes it.
-func _refresh_property_picker() -> void:
-	var previous := ""
-	if _property_picker.selected >= 0:
-		previous = _property_picker.get_item_text(_property_picker.selected)
-
-	_property_picker.clear()
-	var nodes := _selected_tree_nodes()
-	if nodes.is_empty():
-		_target_label.text = "Pick a node to animate. Ctrl-click for several."
-		_add_dialog.get_ok_button().disabled = true
+	if root == null or _timeline == null:
 		return
-
-	for prop in _collect_animatable_properties(nodes[0]):
-		_property_picker.add_item(prop)
-		if prop == previous:
-			_property_picker.select(_property_picker.item_count - 1)
-
-	var has_properties := _property_picker.item_count > 0
-	_add_dialog.get_ok_button().disabled = not has_properties
-	if not has_properties:
-		_target_label.text = "'%s' exposes no animatable properties." % nodes[0].name
-		return
-
-	var names := PackedStringArray()
-	for node in nodes:
-		names.append(node.name)
-	if nodes.size() == 1:
-		_target_label.text = "Target: %s" % names[0]
-	else:
-		_target_label.text = "Targets: %s  (properties from '%s')" % [", ".join(names), names[0]]
-
-
-## Flattens a node's exported properties into keyable paths, expanding vector
-## and color components so users can key a single axis or the alpha channel.
-func _collect_animatable_properties(node: Node) -> PackedStringArray:
-	var out := PackedStringArray()
-	for entry in node.get_property_list():
-		var usage: int = entry["usage"]
-		if usage & PROPERTY_USAGE_EDITOR == 0 or usage & PROPERTY_USAGE_CATEGORY != 0:
-			continue
-		var type: int = entry["type"]
-		if not ANIMATABLE_TYPES.has(type):
-			continue
-		var name: String = entry["name"]
-		if name.begins_with("_") or name.contains("/"):
-			continue
-		out.append(name)
-		match type:
-			TYPE_VECTOR2:
-				out.append(name + ":x")
-				out.append(name + ":y")
-			TYPE_VECTOR3:
-				out.append(name + ":x")
-				out.append(name + ":y")
-				out.append(name + ":z")
-			TYPE_COLOR:
-				out.append(name + ":r")
-				out.append(name + ":g")
-				out.append(name + ":b")
-				out.append(name + ":a")
-	return out
-
-
-func _on_add_dialog_confirmed() -> void:
-	if _timeline == null or _property_picker.selected < 0:
-		return
-	var property := _property_picker.get_item_text(_property_picker.selected)
-	var root := _resolve_root()
-	if root == null:
-		return
-
 	var new_tracks: Array[MotionTrack] = []
 	var skipped := PackedStringArray()
-	for node in _selected_tree_nodes():
+	for node in nodes:
 		# With a multi-node selection the property list comes from the first
 		# node, so the others may not have it.
-		if node.get_indexed(NodePath(property)) == null:
-			skipped.append(node.name)
+		if (node as Node).get_indexed(NodePath(property)) == null:
+			skipped.append((node as Node).name)
 			continue
 		var path := root.get_path_to(node)
 		if _timeline.find_track(path, property) != null:
@@ -614,3 +1031,19 @@ func _on_add_dialog_confirmed() -> void:
 	undo_redo.commit_action()
 	_refresh_controls()
 	_canvas.queue_redraw()
+
+
+# -- saving -------------------------------------------------------------------
+
+func _on_save_pressed() -> void:
+	if _timeline == null:
+		return
+	# A built-in sub-resource is not path-less: it carries the owning scene's
+	# path with a "::id" suffix, which ResourceSaver cannot write to. It has to
+	# be saved by saving the scene instead.
+	if _timeline.resource_path.is_empty() or _timeline.resource_path.contains("::"):
+		EditorInterface.mark_scene_as_unsaved()
+		return
+	var err := ResourceSaver.save(_timeline, _timeline.resource_path)
+	if err != OK:
+		push_error("Godotion: failed to save '%s' (error %d)." % [_timeline.resource_path, err])

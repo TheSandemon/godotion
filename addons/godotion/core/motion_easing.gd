@@ -15,6 +15,41 @@ const BEZIER_SOLVE_ITERATIONS := 12
 const BEZIER_SOLVE_EPSILON := 0.00001
 
 
+## Named bezier handle pairs, in the (seconds-fraction, value-fraction) space
+## [MotionKey] stores handles in. Applying a preset sets the outgoing handle of
+## the left key and the incoming handle of the right one, and switches the left
+## key to [constant MotionKey.Interp.BEZIER].
+##
+## Values mirror the CSS timing functions of the same names, which is what
+## motion designers expect these words to mean.
+const PRESETS := {
+	"Ease": [Vector2(0.25, 0.1), Vector2(-0.25, 0.0)],
+	"Ease In": [Vector2(0.42, 0.0), Vector2(0.0, 0.0)],
+	"Ease Out": [Vector2(0.0, 0.0), Vector2(-0.42, 0.0)],
+	"Ease In Out": [Vector2(0.42, 0.0), Vector2(-0.42, 0.0)],
+	"Quad In": [Vector2(0.55, 0.085), Vector2(-0.32, -0.09)],
+	"Quad Out": [Vector2(0.25, 0.46), Vector2(-0.55, 0.06)],
+	"Expo In": [Vector2(0.95, 0.05), Vector2(-0.205, -0.04)],
+	"Expo Out": [Vector2(0.19, 1.0), Vector2(-0.78, 0.0)],
+	"Back Out": [Vector2(0.175, 0.885), Vector2(-0.68, 0.28)],
+	"Anticipate": [Vector2(0.6, -0.28), Vector2(-0.265, 1.55)],
+	"Linear": [Vector2(0.333, 0.333), Vector2(-0.333, -0.333)],
+}
+
+
+## Preset names in a stable order, for populating a menu.
+static func preset_names() -> PackedStringArray:
+	var out := PackedStringArray()
+	for key in PRESETS:
+		out.append(key)
+	return out
+
+
+## Returns [out_handle, in_handle] for [param name], or an empty array.
+static func preset(name: String) -> Array:
+	return PRESETS.get(name, [])
+
+
 static func apply(interp: int, t: float) -> float:
 	var w := clampf(t, 0.0, 1.0)
 	match interp:

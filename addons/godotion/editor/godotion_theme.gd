@@ -64,15 +64,14 @@ static func font_size() -> int:
 	return ThemeDB.fallback_font_size
 
 
-## Editor icon lookup with a graceful fallback chain, so unknown or custom
-## classes still render something rather than crashing the draw pass.
+## Editor icon lookup. Returns null for an unknown name rather than substituting
+## a generic Node glyph — a wrong icon on a toolbar button reads as a bug, while
+## a missing one just falls back to the button's text.
 static func icon(name: StringName) -> Texture2D:
 	var theme := editor_theme()
-	if theme == null:
+	if theme == null or not theme.has_icon(name, &"EditorIcons"):
 		return null
-	if theme.has_icon(name, &"EditorIcons"):
-		return theme.get_icon(name, &"EditorIcons")
-	return theme.get_icon(&"Node", &"EditorIcons")
+	return theme.get_icon(name, &"EditorIcons")
 
 
 ## Resolves the editor icon for a live node, walking up its inheritance chain
