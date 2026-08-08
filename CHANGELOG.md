@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] — 2026-08-07
+
+### Fixed
+
+- **Auto-key wrote into the selected key regardless of the playhead.** Clicking
+  a key to inspect it armed it; scrubbing elsewhere and posing the object then
+  overwrote that key with a value from a different moment, leaving two identical
+  keys and a flat curve. The natural "key, scrub, move, key" workflow broke as
+  soon as you had clicked a key. Auto-key now records only into a selected key
+  sitting at the playhead, as every other editor does.
+- **Keyframe values were invisible.** `MotionKey.value` was declared
+  `@export_storage`, which grants storage usage but not editor usage, so the
+  value saved and loaded correctly yet could never be seen or edited anywhere in
+  Godot — including through the inspector. `_validate_property()` restores the
+  editor flag.
+- A `Control` inside a `Container` has its position and size rewritten every
+  layout pass, so a position track was applied and immediately undone with no
+  error and no warning. `MotionPlayer` now warns once per track.
+
+### Added
+
+- A readout of the selected key in the toolbar — property, value, time,
+  interpolation — plus a `● REC` marker when the key sits at the playhead and
+  will absorb viewport moves. The armed state is now visible rather than implied
+  by the selection.
+- `tests/diagnose.gd`: run it against any scene to dump every timeline's real
+  contents and name each reason a track would visibly do nothing — unresolved
+  paths, a single key, keys that all hold the same value, all-CONSTANT segments,
+  disabled or soloed tracks, an active loop region, container conflicts.
+
 ## [1.0.0] — 2026-08-07
 
 A complete timeline editor. The v0.1 scaffold could create keys but not edit
@@ -107,6 +137,7 @@ Initial scaffold. Verified against Godot 4.7-stable.
 - Add Track dialog that expands vector and color components into keyable paths.
 - Undo/redo coverage for every mutation via `EditorUndoRedoManager`.
 
-[Unreleased]: https://github.com/TheSandemon/godotion/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/TheSandemon/godotion/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/TheSandemon/godotion/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/TheSandemon/godotion/releases/tag/v1.0.0
 [0.1.0]: https://github.com/TheSandemon/godotion/releases/tag/v0.1.0

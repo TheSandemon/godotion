@@ -27,6 +27,8 @@ func _initialize() -> void:
 	_test_loop_region()
 	_test_easing_presets()
 	_test_track_reorder()
+	_test_key_is_inspectable()
+	_test_layout_conflict()
 	_test_player_applies_to_scene()
 
 	print("")
@@ -491,6 +493,65 @@ func _test_track_reorder() -> void:
 	_check(timeline.move_track(0, 99), "past-the-end target clamps")
 	_check(timeline.tracks.size() == 3, "clamped move keeps every track")
 	_check(timeline.tracks[2] == a, "clamped move lands at the last slot")
+
+
+## Regression: `value` was declared `@export_storage`, which stores a property
+## without giving it editor usage. It saved and loaded correctly but was
+## invisible everywhere in Godot, so there was no way to see what a key held.
+func _test_key_is_inspectable() -> void:
+	var key := MotionKey.new()
+	var seen := {}
+	for entry in key.get_property_list():
+		seen[entry["name"]] = entry["usage"]
+
+	_check(seen.has("value"), "value appears in the property list")
+	var usage: int = seen.get("value", 0)
+	_check(usage & PROPERTY_USAGE_STORAGE != 0, "value is stored")
+	_check(usage & PROPERTY_USAGE_EDITOR != 0, "value is visible in the inspector")
+
+	# The rest of the key must stay inspectable too.
+	for name in ["time", "interp", "in_handle", "out_handle"]:
+		_check(seen.get(name, 0) & PROPERTY_USAGE_EDITOR != 0, "%s is inspectable" % name)
+
+
+## A Control parented to a Container has its position rewritten every layout
+## pass, so a position track is applied and then silently undone. The player
+## must say so rather than looking broken.
+func _test_layout_conflict() -> void:
+	var container := VBoxContainer.new()
+	var child := ColorRect.new()
+	child.name = "Child"
+	container.add_child(child)
+
+	_check(not MotionPlayer.describe_layout_conflict(child, "position").is_empty(),
+		"position inside a Container is reported")
+	_check(not MotionPlayer.describe_layout_conflict(child, "position:x").is_empty(),
+		"sub-path position is reported too")
+	_check(not MotionPlayer.describe_layout_conflict(child, "size").is_empty(),
+		"size inside a Container is reported")
+
+	# Properties a container does not manage must not be flagged.
+	for safe in ["modulate", "rotation", "scale", "self_modulate:a"]:
+		_check(MotionPlayer.describe_layout_conflict(child, safe).is_empty(),
+			"'%s' is not flagged" % safe)
+
+	# A Control that is not in a container is fine.
+	var free_control := ColorRect.new()
+	var plain := Node2D.new()
+	plain.add_child(free_control)
+	_check(MotionPlayer.describe_layout_conflict(free_control, "position").is_empty(),
+		"Control outside a Container is not flagged")
+
+	# Non-Controls never have this problem.
+	var node2d := Node2D.new()
+	var holder := Node2D.new()
+	holder.add_child(node2d)
+	_check(MotionPlayer.describe_layout_conflict(node2d, "position").is_empty(),
+		"Node2D is never flagged")
+
+	container.free()
+	plain.free()
+	holder.free()
 
 
 func _test_player_applies_to_scene() -> void:

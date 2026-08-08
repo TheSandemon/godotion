@@ -25,10 +25,21 @@ enum Interp {
 		emit_changed()
 
 ## Keyed value. Must match the type of the animated property.
+##
+## Declared [code]@export_storage[/code] because a [Variant] cannot be given a
+## plain [code]@export[/code] hint, but that alone leaves the property saved and
+## *invisible* — storage usage without editor usage. [method _validate_property]
+## adds the editor flag back, so the value is actually inspectable. Without it
+## there is nowhere in Godot to see what a key holds.
 @export_storage var value: Variant = 0.0:
 	set(v):
 		value = v
 		emit_changed()
+
+
+func _validate_property(property: Dictionary) -> void:
+	if property.name == "value":
+		property.usage |= PROPERTY_USAGE_EDITOR
 
 ## Interpolation used for the segment starting at this key.
 @export var interp: Interp = Interp.LINEAR:

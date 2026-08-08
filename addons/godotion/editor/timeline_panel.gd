@@ -16,6 +16,9 @@ const GodotionTheme := preload("res://addons/godotion/editor/godotion_theme.gd")
 ## Context-menu ids for the track gutter.
 enum TrackMenu { DELETE, DUPLICATE, OFFSET, SELECT_KEYS, CLEAR_KEYS }
 
+## How close a selected key must sit to the playhead to absorb an auto-key.
+const AUTOKEY_EPSILON := 0.0005
+
 var undo_redo: EditorUndoRedoManager
 
 var _player: MotionPlayer
@@ -42,6 +45,8 @@ var _duration_spin: SpinBox
 var _fps_spin: SpinBox
 var _filter_edit: LineEdit
 var _time_label: Label
+## Readout of the selected key's value, which is otherwise invisible.
+var _key_label: Label
 var _title_label: Label
 
 var _add_dialog: AddTrackDialog
@@ -181,8 +186,15 @@ func _build_toolbar() -> void:
 	bar2.add_child(_filter_edit)
 
 	_time_label = Label.new()
-	_time_label.custom_minimum_size.x = 132
+	_time_label.custom_minimum_size.x = 108
 	bar2.add_child(_time_label)
+
+	bar2.add_child(VSeparator.new())
+	_key_label = Label.new()
+	_key_label.custom_minimum_size.x = 300
+	_key_label.add_theme_color_override("font_color", Color("ffd166"))
+	_key_label.tooltip_text = "The selected key: property, value, time and interpolation. '● REC' means it sits at the playhead and will absorb viewport moves."
+	bar2.add_child(_key_label)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -387,9 +399,52 @@ func _refresh_controls() -> void:
 func _update_time_label() -> void:
 	if _timeline == null:
 		_time_label.text = ""
+		_key_label.text = ""
 		return
 	var frame := roundi(_view.playhead * float(_timeline.fps))
-	_time_label.text = "%.3fs  ·  f%d  ·  %d sel" % [_view.playhead, frame, _view.selection_size()]
+	_time_label.text = "%.3fs · f%d" % [_view.playhead, frame]
+	_key_label.text = _describe_selection()
+
+
+## Plain-language readout of what is selected. Key values are otherwise only
+## visible by hunting through the inspector, which is the first thing users ask
+## for: "where are the keyframe values?"
+func _describe_selection() -> String:
+	var selection := _view.get_selection()
+	if selection.is_empty():
+		return "no key selected"
+	if selection.size() > 1:
+		return "%d keys selected" % selection.size()
+	var track: MotionTrack = selection[0]["track"]
+	var key: MotionKey = selection[0]["key"]
+	var armed := absf(key.time + track.time_offset - _timeline.snap_to_frame(_view.playhead)) <= AUTOKEY_EPSILON
+	return "%s = %s  @ %.3fs  %s%s" % [
+		track.property, _format_value(key.value), key.time + track.time_offset,
+		_interp_name(key.interp), "  ● REC" if armed else ""]
+
+
+static func _format_value(value: Variant) -> String:
+	match typeof(value):
+		TYPE_FLOAT:
+			return "%.3f" % value
+		TYPE_VECTOR2:
+			return "(%.2f, %.2f)" % [value.x, value.y]
+		TYPE_VECTOR3:
+			return "(%.2f, %.2f, %.2f)" % [value.x, value.y, value.z]
+		TYPE_COLOR:
+			return "#%s" % (value as Color).to_html(false)
+	return str(value)
+
+
+static func _interp_name(interp: int) -> String:
+	match interp:
+		MotionKey.Interp.CONSTANT: return "Constant"
+		MotionKey.Interp.LINEAR: return "Linear"
+		MotionKey.Interp.EASE_IN: return "Ease In"
+		MotionKey.Interp.EASE_OUT: return "Ease Out"
+		MotionKey.Interp.EASE_IN_OUT: return "Ease In-Out"
+		MotionKey.Interp.BEZIER: return "Bezier"
+	return "?"
 
 
 # -- selection ----------------------------------------------------------------
@@ -526,6 +581,12 @@ func _capture_autokey() -> void:
 	if root == null:
 		return
 
+	# Auto-key records AT THE PLAYHEAD, as every other editor does. A selected
+	# key somewhere else in time must never absorb a pose from a different
+	# moment: clicking a key to inspect it would otherwise arm it, and the next
+	# move you made anywhere on the timeline would silently overwrite it —
+	# flattening the very animation you were building.
+	var time: float = _timeline.snap_to_frame(_view.playhead)
 	var keys: Array = []
 	var olds: Array = []
 	var news: Array = []
@@ -533,13 +594,15 @@ func _capture_autokey() -> void:
 		var track: MotionTrack = entry["track"]
 		if track.locked or not _autokey_baseline.has(track):
 			continue
+		var key: MotionKey = entry["key"]
+		if absf(key.time + track.time_offset - time) > AUTOKEY_EPSILON:
+			continue
 		var current: Variant = _read_track_value(root, track)
 		if current == null:
 			continue
 		var baseline: Variant = _autokey_baseline[track]
 		if typeof(current) == typeof(baseline) and current == baseline:
 			continue
-		var key: MotionKey = entry["key"]
 		if typeof(key.value) == typeof(current) and key.value == current:
 			continue
 		keys.append(key)

@@ -166,15 +166,54 @@ M4 list, but it directly conflicts with the always-on auto-key the user chose �
 Stop would undo edits auto-key had just captured. Stop still rewinds to 0 and
 applies, which is predictable. Revisit only if auto-key gains an armed mode.
 
+## 2026-08-07 — the actual "no interpolation" cause
+
+Reported workflow: key, scrub, move the object, key — no interpolation, plus
+"I don't see any of the keyframe values anywhere". Two real defects, both found
+only after reproducing the sequence *with a key selected*, which the user would
+naturally do while hunting for its value.
+
+**1. Auto-key wrote into the selected key regardless of the playhead.** Clicking
+a key to inspect it armed it. Scrubbing elsewhere and moving the object then
+overwrote that key with a pose from a different moment — so both keys ended up
+identical and the animation went flat. Reproduced exactly:
+
+    B: first key CLICKED   after move: t=0.0 v=600.0   <- wrong key
+                           after Key:  t=0 v=600  t=1 v=600  -> sample = flat
+
+Auto-key now only captures into a selected key whose time is within
+`AUTOKEY_EPSILON` of the playhead, which is what every other editor does.
+Same sequence now yields `t=0 v=100, t=1 v=600`, sample(0.5) = 350.
+
+**2. Key values were invisible everywhere.** `value` was `@export_storage`,
+which grants STORAGE usage but *not* EDITOR usage (`usage=135170`: no bit 4).
+It round-tripped through `.tres` perfectly and could never be seen or edited —
+including via the inspector push added in v1.0. `_validate_property()` now ORs
+the editor flag back on, and the toolbar carries a live readout of the selected
+key (`position:x = 900.000 @ 1.000s Linear ● REC`), so values are legible
+without leaving the panel. `● REC` marks that the key is at the playhead and
+will absorb viewport moves — the armed state is now visible rather than implied.
+
+Also added `tests/diagnose.gd`: run it against any scene to get the real
+contents of every timeline plus a named reason for each track that would
+visibly do nothing. Built after three rounds of diagnosing against a wrong
+mental model — start there next time instead of guessing.
+
+Lesson worth keeping: every earlier probe drove the panel *without a selection*,
+so it passed. The bug lived entirely in the state a real user creates by
+clicking on things. Probe the gestures users actually perform, not the minimal
+path to the feature.
+
 ### Next session should
 
-1. Drive the panel by hand in a real editor. Everything is verified
-   programmatically, but no human has clicked a box-select, dragged a bezier
-   handle or reordered a track with a mouse. Layout and hit-zone ergonomics are
-   the untested part — the gutter now packs three 12px toggles plus an icon
-   into 248px.
-2. Consider onion-skinning and a ripple/time-scale edit for the selection. Those
+1. Drive the panel by hand in a real editor. Layout and hit-zone ergonomics are
+   still the untested part — the gutter packs three 12px toggles plus an icon
+   into 248px, and no human has dragged a bezier handle with a mouse.
+2. Reconsider whether always-on auto-key is the right default at all. Restricting
+   it to the playhead removed the footgun, but an armed Record button would make
+   the state explicit rather than inferred from a selection.
+3. Consider onion-skinning and a ripple/time-scale edit for the selection. Those
    are the obvious remaining motion-graphics gaps.
-3. `_process` on the panel runs every editor frame to poll auto-key. It early-
+4. `_process` on the panel runs every editor frame to poll auto-key. It early-
    returns when nothing is selected, but if the editor ever feels sluggish with
    a large timeline open, that poll is the first thing to look at.
