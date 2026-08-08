@@ -29,6 +29,7 @@ func _initialize() -> void:
 	_test_track_reorder()
 	_test_key_is_inspectable()
 	_test_layout_conflict()
+	_test_property_picker_order()
 	_test_player_applies_to_scene()
 
 	print("")
@@ -552,6 +553,43 @@ func _test_layout_conflict() -> void:
 	container.free()
 	plain.free()
 	holder.free()
+
+
+## Regression: the Add Track picker offered properties in `get_property_list()`
+## order, so index 0 — the default selection — was `process_mode` for every node
+## type in existence. Accepting the default produced a track that cannot move
+## anything on screen, which reads as "keyframes do nothing".
+##
+## The dialog script is editor-only but this function is static and pure, so it
+## is testable here.
+func _test_property_picker_order() -> void:
+	const Dialog := preload("res://addons/godotion/editor/add_track_dialog.gd")
+
+	for maker in [Label.new(), ColorRect.new(), Node2D.new(), Sprite2D.new()]:
+		var node: Node = maker
+		var props := Dialog.collect_animatable_properties(node)
+		var label := node.get_class()
+		_check(props.size() > 0, "%s exposes animatable properties" % label)
+		_check(props[0] == "position", "%s defaults to 'position', not internals" % label)
+
+		# The engine bookkeeping that used to lead the list must be gone entirely.
+		for banned in ["process_mode", "process_priority", "physics_interpolation_mode",
+				"auto_translate_mode", "process_thread_group"]:
+			_check(not props.has(banned), "%s omits '%s'" % [label, banned])
+
+		# Component expansion must survive the reordering.
+		_check(props.has("position:x") and props.has("position:y"),
+			"%s still expands vector components" % label)
+		node.free()
+
+	# Colors keep their channel expansion, and alpha is reachable.
+	var rect := ColorRect.new()
+	var rect_props := Dialog.collect_animatable_properties(rect)
+	_check(rect_props.has("modulate:a"), "modulate:a is offered")
+	_check(rect_props.has("color"), "ColorRect keeps its own 'color'")
+	# Preferred entries lead, but nothing useful is lost from the tail.
+	_check(rect_props.has("visible"), "less-common properties are still listed")
+	rect.free()
 
 
 func _test_player_applies_to_scene() -> void:

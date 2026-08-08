@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The Add Track picker defaulted to `process_mode`.** Properties were listed
+  in `get_property_list()` order, which puts engine bookkeeping first for every
+  node type in existence — `process_mode`, `process_priority`,
+  `physics_interpolation_mode` and friends. Accepting the dialog's default
+  selection therefore produced a track that cannot move anything on screen, and
+  the resulting "keyframes do nothing" is indistinguishable from a broken
+  plugin. Those properties are now excluded outright, and the list leads with
+  `position`, `rotation`, `scale`, `size`, `modulate`.
+
 - **Auto-key wrote into the selected key regardless of the playhead.** Clicking
   a key to inspect it armed it; scrubbing elsewhere and posing the object then
   overwrote that key with a value from a different moment, leaving two identical

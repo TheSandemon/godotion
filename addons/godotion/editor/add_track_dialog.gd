@@ -180,10 +180,36 @@ func _refresh_properties() -> void:
 		_target_label.text = "Targets: %s  (properties from '%s')" % [", ".join(names), names[0]]
 
 
+## Engine bookkeeping that is technically an animatable type but never sensible
+## to key. These sort first in `get_property_list()`, so without this filter the
+## picker's default selection is `process_mode` for every node in existence —
+## a track that provably cannot move anything on screen.
+const EXCLUDED := [
+	"process_mode", "process_priority", "process_physics_priority",
+	"process_thread_group", "process_thread_group_order",
+	"process_thread_messages", "physics_interpolation_mode",
+	"auto_translate_mode", "editor_description", "unique_name_in_owner",
+	"scene_file_path", "owner", "multiplayer", "script",
+]
+
+## Properties worth offering first, most-animated first. Anything not listed
+## keeps its natural order after these.
+const PREFERRED := [
+	"position", "global_position", "rotation", "global_rotation", "scale",
+	"global_scale", "skew", "size", "modulate", "self_modulate", "color",
+	"offset_left", "offset_top", "offset_right", "offset_bottom",
+	"pivot_offset", "visible", "z_index",
+]
+
+
 ## Flattens a node's exported properties into keyable paths, expanding vector
 ## and color components so users can key a single axis or the alpha channel.
+##
+## Ordered so the first entry is something worth animating: the dropdown's
+## default selection is whatever lands at index 0, and users reasonably trust it.
 static func collect_animatable_properties(node: Node) -> PackedStringArray:
-	var out := PackedStringArray()
+	var preferred := PackedStringArray()
+	var rest := PackedStringArray()
 	for entry in node.get_property_list():
 		var usage: int = entry["usage"]
 		if usage & PROPERTY_USAGE_EDITOR == 0 or usage & PROPERTY_USAGE_CATEGORY != 0:
@@ -192,23 +218,33 @@ static func collect_animatable_properties(node: Node) -> PackedStringArray:
 		if not ANIMATABLE_TYPES.has(type):
 			continue
 		var name: String = entry["name"]
-		if name.begins_with("_") or name.contains("/"):
+		if name.begins_with("_") or name.contains("/") or EXCLUDED.has(name):
 			continue
-		out.append(name)
+		var bucket := preferred if PREFERRED.has(name) else rest
+		bucket.append(name)
 		match type:
 			TYPE_VECTOR2:
-				out.append(name + ":x")
-				out.append(name + ":y")
+				bucket.append(name + ":x")
+				bucket.append(name + ":y")
 			TYPE_VECTOR3:
-				out.append(name + ":x")
-				out.append(name + ":y")
-				out.append(name + ":z")
+				bucket.append(name + ":x")
+				bucket.append(name + ":y")
+				bucket.append(name + ":z")
 			TYPE_COLOR:
-				out.append(name + ":r")
-				out.append(name + ":g")
-				out.append(name + ":b")
-				out.append(name + ":a")
+				bucket.append(name + ":r")
+				bucket.append(name + ":g")
+				bucket.append(name + ":b")
+				bucket.append(name + ":a")
+
+	# Emit PREFERRED in its own order rather than the node's.
+	var out := PackedStringArray()
+	for wanted in PREFERRED:
+		for candidate in preferred:
+			if candidate == wanted or candidate.begins_with(wanted + ":"):
+				out.append(candidate)
+	out.append_array(rest)
 	return out
+
 
 
 func _on_confirmed() -> void:
