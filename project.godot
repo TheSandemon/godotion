@@ -22,7 +22,7 @@ config/icon="res://addons/godotion/icons/motion_player.svg"
 
 [editor_plugins]
 
-enabled=PackedStringArray("res://addons/godotion/plugin.cfg")
+enabled=PackedStringArray("res://addons/godotion/plugin.cfg", "res://addons/godotion_probe/plugin.cfg")
 
 [rendering]
 

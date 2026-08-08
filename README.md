@@ -6,10 +6,11 @@ Scene nodes become tracks. Each track drives one property of one node, keyed on
 a drawn timeline that sits in the editor's bottom panel and borrows the editor's
 own icons and theme so it reads as part of Godot rather than bolted onto it.
 
-> **Status: v1.0.0.** Verified on **Godot 4.7-stable**: clean import, plugin
-> loads, 195 headless assertions over the runtime core, and 30 assertions driven
-> against a live editor covering keying, auto-key, the clipboard, tracks,
-> markers and the curve editor.
+> **Status: v1.1.0.** Verified on **Godot 4.7-stable**: clean import, plugin
+> loads, **302 headless assertions** over the runtime core, and **45 assertions
+> driven against a live editor** covering keying, re-keying, auto-key arming,
+> the clipboard, track reordering, locking, markers, the loop region and the
+> curve editor. Both suites run in CI on every push.
 
 ## Why not AnimationPlayer?
 
@@ -25,8 +26,12 @@ node to evaluate them — identically in the editor preview and at runtime.
 2. **Project → Project Settings → Plugins**, enable **Godotion**.
 3. A **Godotion** tab appears in the bottom panel.
 
-Or clone this repository and open it directly — it *is* a Godot project, with a
-small demo scene under `demo/`.
+Or clone this repository and open it directly — it *is* a Godot project. The
+demo scene under `demo/` is a staggered three-card entrance: fade, scale with a
+`Back Out` overshoot, and a rise, each card offset a beat behind the last using
+per-track `time_offset` rather than three sets of shifted keys. Its timeline is
+a plain `.tres` at `demo/demo_timeline.tres`, so it doubles as a worked example
+of the saved format. Run `tests/build_demo.gd` to regenerate both files.
 
 ## Usage
 
@@ -53,7 +58,15 @@ immediately. There is no armed Record button — selection *is* the arm.
 
 Capture is measured against a baseline that is re-snapshotted after every
 preview write, so scrubbing past a selected key never overwrites it. Only a
-change you make yourself counts. Locked tracks never capture.
+change you make yourself counts. Locked tracks never capture. A selected key
+only absorbs edits while it sits *at* the playhead — the toolbar's `● REC`
+marker tells you when that is true.
+
+> **Previewing writes to your scene.** Scrubbing and playback pose the animated
+> nodes, and Stop rewinds to the start and poses them there rather than
+> restoring what they looked like before you pressed Play. That is deliberate:
+> with always-on auto-key, restoring would undo edits auto-key had just
+> captured. Treat the scene's saved pose as "wherever the playhead last was".
 
 ### Curve editing
 
@@ -62,20 +75,33 @@ drawn as the curve the runtime will actually produce — the view samples the
 track rather than re-deriving the maths, so the picture cannot drift from
 playback.
 
+Drag a key to move it: horizontally in time, vertically to change its value.
+Hold <kbd>Shift</kbd> to pin the value and move in time only. The graph's
+vertical axis is held still for the duration of a drag, so the key does not
+chase the cursor as the range it is scaled to changes underneath it.
+
 Select a key set to `BEZIER` and its handles become draggable. Handles are
 constrained to their own side of the key, since a handle that crosses over makes
 the bezier X solve non-monotonic. The **Preset** dropdown applies CSS-style
 easing curves (`Ease`, `Expo Out`, `Anticipate`, ...) to the selected keys.
 
+**Norm** scales every curve to its own value range instead of one shared axis.
+Without it a `modulate:a` track (0–1) is a flat line next to a `position:y`
+track (260–300); with it both are readable, and each track's real span is
+printed beside its name in the gutter.
+
 Non-numeric tracks — vectors, colors, booleans — cannot be graphed. The curve
-view says how many it hid rather than silently omitting them.
+view says how many it hid rather than silently omitting them. The **Filter**
+box applies to both views, so switching between them never changes what you are
+looking at.
 
 ### Timeline controls
 
 | Gesture | Action |
 | --- | --- |
 | Drag the ruler | Scrub the playhead |
-| Drag a key | Move it in time (snaps to frames) |
+| Drag a key | Move it in time (snaps to frames); in the curve view, vertically to change its value |
+| <kbd>Shift</kbd> while dragging in the curve view | Pin the value, move in time only |
 | Hold <kbd>Ctrl</kbd> while dragging | Bypass frame snapping |
 | Drag empty lane space | Box-select keys |
 | <kbd>Shift</kbd> + click a key | Add to / remove from the selection |
@@ -92,10 +118,14 @@ view says how many it hid rather than silently omitting them.
 | <kbd>Shift</kbd> + wheel | Pan time |
 | Middle-drag | Pan both axes |
 
+Both views also carry ordinary scrollbars, which double as an indication of how
+much timeline is off-screen.
+
 ### Shortcuts
 
 Active only while the panel has focus, so they never steal from the script
-editor.
+editor. The panel takes focus when it opens, and text fields inside it keep
+their own <kbd>Ctrl</kbd>+<kbd>A</kbd> and <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
 | Key | Action |
 | --- | --- |
@@ -176,13 +206,22 @@ player.looped.connect(...)
 player.time_changed.connect(func(t: float) -> void: print(t))
 ```
 
-Interpolation modes per key: `CONSTANT`, `LINEAR`, `EASE_IN`, `EASE_OUT`,
-`EASE_IN_OUT`, `BEZIER`. Bezier segments use the outgoing handle of the left key
-and the incoming handle of the right one, solved for X by bisection so flat
-handles behave.
+`looped` fires once per cycle — for `PING_PONG`, once per full there-and-back —
+and `get_time()` always returns a position inside the timeline, never an
+ever-growing total. With a loop region active, `seek()`, `stop()` and the end of
+playback all resolve against the region rather than the full duration.
 
-Values interpolate by type — floats, ints, `Vector2/3/4`, `Color`, `Quaternion`
-(slerp), `Transform2D/3D`. Anything else snaps at the segment midpoint.
+Interpolation modes per key: `CONSTANT`, `LINEAR`, `EASE_IN`, `EASE_OUT`,
+`EASE_IN_OUT`, `BEZIER`. The three eases are cubic curves and are labelled
+**Cubic In / Out / In-Out** in the UI, so they do not read as synonyms of the
+bezier presets named after the CSS timing functions — those are a different
+thing, applied through the **Preset** dropdown. Bezier segments use the outgoing
+handle of the left key and the incoming handle of the right one, solved for X by
+bisection so flat handles behave.
+
+Values interpolate by type — floats, ints, `Vector2/3/4`, `Vector2i/3i/4i`
+(rounded), `Rect2`, `Color`, `Quaternion` (slerp), `Basis` (slerp),
+`Transform2D/3D`. Anything else snaps at the segment midpoint.
 
 ## Layout
 
@@ -206,8 +245,18 @@ addons/godotion/
     key_clipboard.gd     copy/paste buffer
     godotion_theme.gd    editor theme bridge + track accent palette
   icons/
-demo/                    scratch scene for exercising the plugin
+addons/godotion_probe/   dev-only editor test harness — not part of the plugin
+demo/
+  demo.tscn              staggered card entrance, generated by tests/build_demo.gd
+  demo_timeline.tres     the same timeline as a standalone resource
+tests/
+  test_core.gd           headless runtime suite
+  build_demo.gd          regenerates the demo scene and timeline
+  diagnose.gd            explains why a given scene is not animating
 ```
+
+Do not copy `addons/godotion_probe/` into your own project — it exists to drive
+this plugin's editor layer in CI, and is inert without its command-line flag.
 
 `core/` never references `EditorInterface`, so exported builds carry only the
 runtime. `editor/godotion_theme.gd` deliberately has no `class_name` to keep it
@@ -215,9 +264,11 @@ out of the global class table at runtime.
 
 ## Version support
 
-Developed and verified against **Godot 4.7-stable**. Written against the Godot 4
-plugin API, which has been stable across the 4.x series, so earlier 4.x should
-work — `config/features` declares `4.4` — but only 4.7 is tested.
+Developed, tested and verified against **Godot 4.7-stable**, which is also what
+`project.godot` declares under `config/features`. It is written against the
+Godot 4 plugin API, which has been stable across the 4.x series, so earlier 4.x
+releases are likely to work — but that is an expectation, not a claim: no other
+version is tested, and none is supported.
 
 ## Tests
 
@@ -228,16 +279,35 @@ track reordering, loop/ping-pong time wrapping, and the player writing into a
 live scene tree.
 
 ```bash
-godot --headless --path . --script res://tests/test_core.gd
+godot --headless --path . --import && godot --headless --path . --script res://tests/test_core.gd
 ```
 
-Exits non-zero if any assertion fails, so it drops straight into CI.
+The editor layer needs a real editor: `EditorUndoRedoManager`, the inspector and
+built-in `res://scene.tscn::Id` sub-resource paths have no headless `SceneTree`
+equivalent, and every serious defect in this plugin's history lived there. So it
+is driven by a probe `EditorPlugin` that boots the editor headless, opens the
+demo, and calls the panel's own handlers exactly as a click would:
 
-The editor layer needs a real editor. It is verified with a throwaway
-`EditorPlugin` that boots `--headless --editor`, opens the demo scene, drives the
-panel's own handlers and asserts on the result — see `STATE.md` for the
-technique. That is how auto-key, the clipboard, solo/lock, markers and the curve
-handles were checked.
+```bash
+godot --headless --editor --path . -- --godotion-probe
+```
+
+That covers keying, re-keying, auto-key arming (including that scrubbing does
+*not* corrupt a selected key), the clipboard, reordering under an active filter,
+lock and solo, markers, the loop region and curve-handle and value dragging.
+The probe is inert without the flag, so having it enabled costs a normal editor
+session nothing.
+
+Both suites exit non-zero on failure and run on every push — see
+`.github/workflows/tests.yml`. `tests/diagnose.gd` runs there too, against the
+demo, so a demo that has quietly stopped animating fails the build:
+
+```bash
+godot --headless --path . --script res://tests/diagnose.gd -- res://your_scene.tscn
+```
+
+Run it against your own scene to get the real contents of every timeline plus a
+named reason for each track that would visibly do nothing.
 
 ## Contributing
 

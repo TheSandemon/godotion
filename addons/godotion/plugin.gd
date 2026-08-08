@@ -72,6 +72,10 @@ func _shortcut_input(event: InputEvent) -> void:
 	var focus := _panel.get_viewport().gui_get_focus_owner()
 	if focus == null or not _panel.is_ancestor_of(focus):
 		return
+	# The panel's own text fields are inside the panel too. Ctrl+A in the filter
+	# box means "select this text", not "select every key on the timeline".
+	if focus is LineEdit or focus is TextEdit:
+		return
 
 	var handled := true
 	if event.is_command_or_control_pressed():

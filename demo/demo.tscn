@@ -1,30 +1,54 @@
-[gd_scene format=3 uid="uid://3xwa875inxgc"]
+[gd_scene format=3]
 
-[ext_resource type="Script" uid="uid://djk067crn4waw" path="res://addons/godotion/core/motion_player.gd" id="1_player"]
-[ext_resource type="Script" uid="uid://co2onqoiaaclb" path="res://addons/godotion/core/motion_timeline.gd" id="2_dar0o"]
-[ext_resource type="Script" uid="uid://ca3o31nsmihi3" path="res://addons/godotion/core/motion_track.gd" id="3_j5lb4"]
+[ext_resource type="Script" path="res://addons/godotion/core/motion_player.gd" id="1_ytiva"]
+[ext_resource type="Resource" path="res://demo/demo_timeline.tres" id="2_dar0o"]
 
-[sub_resource type="Resource" id="Resource_bk8io"]
-script = ExtResource("2_dar0o")
-metadata/_custom_type_script = "uid://co2onqoiaaclb"
+[node name="Demo" type="Node2D" unique_id=331965140]
 
-[node name="Demo" type="Node2D" unique_id=2143530900]
+[node name="Background" type="ColorRect" parent="." unique_id=754019877]
+offset_right = 1152.0
+offset_bottom = 648.0
+color = Color(0.078431375, 0.09411765, 0.12156863, 1)
 
-[node name="Card" type="ColorRect" parent="." unique_id=927742767]
-offset_left = 220.0
-offset_top = 140.0
-offset_right = 580.0
-offset_bottom = 340.0
-color = Color(0.32, 0.62, 0.92, 1)
-
-[node name="Title" type="Label" parent="." unique_id=1832651271]
-offset_left = 240.0
-offset_top = 160.0
-offset_right = 560.0
-offset_bottom = 200.0
+[node name="Title" type="Label" parent="." unique_id=317917878]
+modulate = Color(1, 1, 1, 0)
+offset_left = 80.0
+offset_top = 96.0
+offset_right = 600.0
+offset_bottom = 150.0
 text = "Godotion"
 
-[node name="MotionPlayer" type="Node" parent="." unique_id=1445132390]
-script = ExtResource("1_player")
-timeline = SubResource("Resource_bk8io")
+[node name="Card1" type="ColorRect" parent="." unique_id=126637523]
+modulate = Color(1, 1, 1, 0)
+offset_left = 80.0
+offset_top = 260.0
+offset_right = 240.0
+offset_bottom = 420.0
+scale = Vector2(0.6, 0.6)
+pivot_offset = Vector2(80, 80)
+color = Color(0.37254903, 0.69803923, 1, 1)
+
+[node name="Card2" type="ColorRect" parent="." unique_id=1337232919]
+modulate = Color(1, 1, 1, 0)
+offset_left = 280.0
+offset_top = 260.0
+offset_right = 440.0
+offset_bottom = 420.0
+scale = Vector2(0.6, 0.6)
+pivot_offset = Vector2(80, 80)
+color = Color(0.77254903, 0.54509807, 1, 1)
+
+[node name="Card3" type="ColorRect" parent="." unique_id=325863245]
+modulate = Color(1, 1, 1, 0)
+offset_left = 480.0
+offset_top = 260.0
+offset_right = 640.0
+offset_bottom = 420.0
+scale = Vector2(0.6, 0.6)
+pivot_offset = Vector2(80, 80)
+color = Color(0.33333334, 0.8392157, 0.627451, 1)
+
+[node name="MotionPlayer" type="Node" parent="." unique_id=556886233]
+script = ExtResource("1_ytiva")
+timeline = ExtResource("2_dar0o")
 autoplay = true

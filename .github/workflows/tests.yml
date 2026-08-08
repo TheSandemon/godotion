@@ -1,0 +1,56 @@
+name: tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.7-stable"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the Godot binary
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/godot
+          key: godot-${{ env.GODOT_VERSION }}
+
+      - name: Download Godot
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/godot
+          curl -fsSL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -j /tmp/godot.zip -d ~/godot
+          mv ~/godot/Godot_v${GODOT_VERSION}_linux.x86_64 ~/godot/godot
+          chmod +x ~/godot/godot
+
+      - name: Add Godot to PATH
+        run: echo "$HOME/godot" >> "$GITHUB_PATH"
+
+      # The global class table is built during import. A class_name added since
+      # the last run does not exist until this pass completes, and every
+      # reference to it is a parse error until then — so this is not optional.
+      - name: Import
+        run: godot --headless --path . --import
+
+      - name: Runtime core suite
+        run: godot --headless --path . --script res://tests/test_core.gd
+
+      # The editor layer needs a real editor: the undo manager, the inspector
+      # and built-in sub-resource paths have no headless SceneTree equivalent.
+      # The probe plugin is inert without this flag.
+      - name: Editor probe
+        run: godot --headless --editor --path . -- --godotion-probe
+
+      # A demo that has quietly stopped animating is a broken demo. `diagnose`
+      # exits non-zero when any track would visibly do nothing.
+      - name: Demo smoke test
+        run: godot --headless --path . --script res://tests/diagnose.gd

@@ -32,6 +32,7 @@ enum Kind {
 	set(v):
 		property = v
 		_kind_cache = -1
+		_path_cache = NodePath()
 		emit_changed()
 
 @export var enabled: bool = true:
@@ -81,6 +82,17 @@ var _kind_cache: int = -1
 ## Null-free, time-sorted view of [member keys], rebuilt on every mutation so
 ## sampling never pays for filtering.
 var _valid_keys: Array[MotionKey] = []
+## [member property] as a [NodePath], built once. [MotionPlayer] resolves this
+## for every active track every frame; constructing it there allocated per frame.
+var _path_cache: NodePath = NodePath()
+
+
+## [member property] as the [NodePath] that [method Object.get_indexed] wants.
+## Cached, so per-frame evaluation does not rebuild it.
+func get_property_path() -> NodePath:
+	if _path_cache.is_empty() and not property.is_empty():
+		_path_cache = NodePath(property)
+	return _path_cache
 
 
 ## Returns a [enum Kind] value. Typed as [int] because GDScript rejects casting
@@ -127,8 +139,13 @@ func get_valid_keys() -> Array[MotionKey]:
 ##
 ## Also re-subscribes to each key's [signal Resource.changed] — mirroring what
 ## [MotionTimeline] does for its tracks — so an edit to a key's value, time or
-## interpolation propagates up to the panel and repaints it.
+## interpolation propagates up to the panel and repaints it. Subscriptions are
+## dropped first: a key removed from the array must stop repainting this track,
+## and a stale connection also keeps the key alive.
 func sort_keys() -> void:
+	for key in _valid_keys:
+		if key != null and key.changed.is_connected(_on_key_changed):
+			key.changed.disconnect(_on_key_changed)
 	keys.sort_custom(_compare_keys)
 	_valid_keys = []
 	for key in keys:
@@ -203,7 +220,9 @@ func get_length() -> float:
 
 
 ## Smallest and largest keyed value, used by the curve view to scale its
-## vertical axis. Returns [code]Vector2.ZERO[/code] for non-numeric tracks.
+## vertical axis. Returns [code]Vector2.ZERO[/code] when no key holds a number,
+## which is indistinguishable from a genuine 0..0 range — gate on
+## [method is_curve_editable] first rather than reading meaning into the zero.
 func get_value_range() -> Vector2:
 	var low := INF
 	var high := -INF
@@ -289,6 +308,18 @@ static func interpolate_values(a: Variant, b: Variant, weight: float) -> Variant
 			return (a as Vector3).lerp(b, weight)
 		TYPE_VECTOR4:
 			return (a as Vector4).lerp(b, weight)
+		TYPE_VECTOR2I:
+			return Vector2i((a as Vector2i as Vector2).lerp(b as Vector2i as Vector2, weight).round())
+		TYPE_VECTOR3I:
+			return Vector3i((a as Vector3i as Vector3).lerp(b as Vector3i as Vector3, weight).round())
+		TYPE_VECTOR4I:
+			return Vector4i((a as Vector4i as Vector4).lerp(b as Vector4i as Vector4, weight).round())
+		TYPE_RECT2:
+			var ra := a as Rect2
+			var rb := b as Rect2
+			return Rect2(ra.position.lerp(rb.position, weight), ra.size.lerp(rb.size, weight))
+		TYPE_BASIS:
+			return (a as Basis).slerp(b, weight)
 		TYPE_COLOR:
 			return (a as Color).lerp(b, weight)
 		TYPE_QUATERNION:
@@ -300,11 +331,17 @@ static func interpolate_values(a: Variant, b: Variant, weight: float) -> Variant
 	return b if weight >= 0.5 else a
 
 
+## Deep copy, including the keys. Every authored field comes along — dropping
+## [member time_offset] in particular defeated the main reason to duplicate a
+## track at all, which is staggering an otherwise identical one.
 func duplicate_track() -> MotionTrack:
 	var copy := MotionTrack.new()
 	copy.node_path = node_path
 	copy.property = property
 	copy.enabled = enabled
+	copy.locked = locked
+	copy.solo = solo
+	copy.time_offset = time_offset
 	copy.kind_override = kind_override
 	var new_keys: Array[MotionKey] = []
 	for key in _valid_keys:

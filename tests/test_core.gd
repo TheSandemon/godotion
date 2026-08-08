@@ -31,6 +31,14 @@ func _initialize() -> void:
 	_test_layout_conflict()
 	_test_property_picker_order()
 	_test_player_applies_to_scene()
+	_test_duplicate_track_is_complete()
+	_test_reorder_by_track()
+	_test_handles_emit_changed()
+	_test_stale_key_subscriptions()
+	_test_active_track_cache()
+	_test_property_path_cache()
+	_test_player_loops_every_cycle()
+	_test_player_respects_play_range()
 
 	print("")
 	print("%d passed, %d failed" % [_passed, _failed])
@@ -135,6 +143,21 @@ func _test_interpolation_types() -> void:
 	_check(MotionTrack.interpolate_values(Color.BLACK, Color.WHITE, 0.5).r == 0.5, "Color lerp")
 	_check(MotionTrack.interpolate_values(true, false, 0.2) == true, "bool snaps low")
 	_check(MotionTrack.interpolate_values(true, false, 0.8) == false, "bool snaps high")
+
+	# Integer vectors and Rect2 used to fall through to the discrete branch and
+	# snap at the midpoint, which reads as "the track does nothing, then jumps".
+	_check(MotionTrack.interpolate_values(Vector2i.ZERO, Vector2i(10, 20), 0.5) == Vector2i(5, 10),
+		"Vector2i lerps and rounds")
+	_check(MotionTrack.interpolate_values(Vector3i.ZERO, Vector3i(2, 4, 7), 0.5) == Vector3i(1, 2, 4),
+		"Vector3i lerps and rounds")
+	_check(MotionTrack.interpolate_values(Vector4i.ZERO, Vector4i(2, 4, 6, 8), 0.5) == Vector4i(1, 2, 3, 4),
+		"Vector4i lerps and rounds")
+	var rect: Rect2 = MotionTrack.interpolate_values(
+		Rect2(0, 0, 10, 10), Rect2(10, 10, 20, 20), 0.5)
+	_check(rect.position == Vector2(5, 5) and rect.size == Vector2(15, 15), "Rect2 lerps both parts")
+	var basis: Basis = MotionTrack.interpolate_values(
+		Basis.IDENTITY, Basis.from_euler(Vector3(0, PI * 0.5, 0)), 0.5)
+	_check(basis.get_euler().y > 0.1, "Basis slerps rather than snapping")
 	# Mismatched types must degrade rather than error.
 	_check(MotionTrack.interpolate_values(1.0, Vector2.ZERO, 0.2) == 1.0, "type mismatch falls back")
 
@@ -640,5 +663,245 @@ func _test_player_applies_to_scene() -> void:
 	broken.set_key(0.0, 5.0)
 	player.apply_at(0.0)
 	_check(true, "missing node path does not crash")
+
+	root.queue_free()
+
+
+## Regression: duplicating a track dropped `time_offset`, `locked` and `solo`.
+## Staggering a duplicate is the main reason to duplicate a track at all, and
+## `time_offset` is the field that does the staggering.
+func _test_duplicate_track_is_complete() -> void:
+	var track := MotionTrack.new()
+	track.node_path = NodePath("Card")
+	track.property = "position:x"
+	track.time_offset = 1.25
+	track.locked = true
+	track.solo = true
+	track.enabled = false
+	track.kind_override = MotionTrack.Kind.SCALE
+	track.set_key(0.0, 10.0)
+	track.set_key(1.0, 20.0)
+
+	var copy := track.duplicate_track()
+	_close(copy.time_offset, 1.25, "duplicate keeps time_offset")
+	_check(copy.locked, "duplicate keeps locked")
+	_check(copy.solo, "duplicate keeps solo")
+	_check(not copy.enabled, "duplicate keeps enabled")
+	_check(copy.kind_override == MotionTrack.Kind.SCALE, "duplicate keeps kind_override")
+	_check(copy.node_path == track.node_path, "duplicate keeps node_path")
+	_check(copy.get_valid_keys().size() == 2, "duplicate copies the keys")
+	_check(copy.get_valid_keys()[0] != track.get_valid_keys()[0], "duplicated keys are new resources")
+
+
+## Regression: the dope sheet reported a *row* index — into the filtered,
+## null-free view — and the panel fed it to `move_track`, which indexes the raw
+## array. With a hole in the array (or a filter set) the track landed in the
+## wrong slot. Reordering is now expressed as "put this one before that one".
+func _test_reorder_by_track() -> void:
+	var a := MotionTrack.new()
+	a.property = "a"
+	var b := MotionTrack.new()
+	b.property = "b"
+	var c := MotionTrack.new()
+	c.property = "c"
+
+	# The case that used to fail: a hole ahead of every real track.
+	var timeline := MotionTimeline.new()
+	var raw: Array[MotionTrack] = [null, a, b, c]
+	timeline.tracks = raw
+	var target := timeline.resolve_move_target(c, b)
+	_check(target >= 0, "moving c before b resolves")
+	_check(timeline.move_track(timeline.tracks.find(c), target), "move applies")
+	var order := PackedStringArray()
+	for track in timeline.get_valid_tracks():
+		order.append(track.property)
+	_check(order == PackedStringArray(["a", "c", "b"]),
+		"c lands before b across a hole (got %s)" % [order])
+
+	# Forward moves: the source is spliced out first, so the target shifts down.
+	var forward := MotionTimeline.new()
+	var raw2: Array[MotionTrack] = [a, b, c]
+	forward.tracks = raw2
+	var t2 := forward.resolve_move_target(a, c)
+	_check(forward.move_track(0, t2), "moving a before c applies")
+	_check(forward.tracks[0] == b and forward.tracks[1] == a and forward.tracks[2] == c,
+		"a lands immediately before c")
+
+	# A null target means "to the end".
+	var tail := MotionTimeline.new()
+	var raw3: Array[MotionTrack] = [a, b, c]
+	tail.tracks = raw3
+	var t3 := tail.resolve_move_target(a, null)
+	_check(tail.move_track(0, t3), "moving a to the end applies")
+	_check(tail.tracks[2] == a, "a lands last")
+
+	# No-ops must be reported as such rather than pushing an empty undo step.
+	_check(tail.resolve_move_target(a, a) == -1, "moving a track before itself is a no-op")
+	_check(tail.resolve_move_target(a, null) == -1, "moving the last track to the end is a no-op")
+	var orphan := MotionTrack.new()
+	_check(tail.resolve_move_target(orphan, a) == -1, "a track not in the timeline is rejected")
+
+
+## Regression: in_handle and out_handle were the only key members without a
+## setter, so editing a bezier handle changed the curve and notified nobody.
+func _test_handles_emit_changed() -> void:
+	var key := MotionKey.new()
+	var count := [0]
+	key.changed.connect(func() -> void: count[0] += 1)
+
+	key.out_handle = Vector2(0.5, 0.5)
+	_check(count[0] == 1, "out_handle emits changed")
+	key.in_handle = Vector2(-0.5, 0.5)
+	_check(count[0] == 2, "in_handle emits changed")
+
+	# And the track must relay it, the way it already relays value/time/interp.
+	var track := MotionTrack.new()
+	track.add_key(key)
+	var relayed := [0]
+	track.changed.connect(func() -> void: relayed[0] += 1)
+	key.out_handle = Vector2(0.75, 0.0)
+	_check(relayed[0] > 0, "the track relays a handle edit")
+
+
+## Regression: sort_keys subscribed to every key but never unsubscribed, so a
+## removed key kept repainting the track it no longer belonged to — and stayed
+## alive as long as that track did.
+func _test_stale_key_subscriptions() -> void:
+	var track := MotionTrack.new()
+	var key := MotionKey.new()
+	key.time = 0.0
+	key.value = 1.0
+	track.add_key(key)
+	_check(key.changed.get_connections().size() == 1, "the track subscribes to its key")
+
+	track.remove_key(key)
+	_check(key.changed.get_connections().is_empty(), "removing a key drops the subscription")
+
+	var timeline := MotionTimeline.new()
+	timeline.add_track(track)
+	_check(track.changed.get_connections().size() == 1, "the timeline subscribes to its track")
+	timeline.remove_track(track)
+	_check(track.changed.get_connections().is_empty(), "removing a track drops the subscription")
+
+	var marker := MotionMarker.new()
+	timeline.add_marker(marker)
+	_check(marker.changed.get_connections().size() == 1, "the timeline subscribes to its marker")
+	timeline.remove_marker(marker)
+	_check(marker.changed.get_connections().is_empty(), "removing a marker drops the subscription")
+
+
+## get_active_tracks is called every frame, so it caches — but the cache must
+## fall over the moment solo, enable or the track list changes.
+func _test_active_track_cache() -> void:
+	var timeline := MotionTimeline.new()
+	var a := timeline.get_or_create_track(NodePath("A"), "position:x")
+	var b := timeline.get_or_create_track(NodePath("B"), "position:x")
+	_check(timeline.get_active_tracks().size() == 2, "both tracks start active")
+	_check(timeline.get_active_tracks().size() == 2, "a repeat call agrees")
+
+	b.enabled = false
+	_check(timeline.get_active_tracks().size() == 1, "disabling invalidates the cache")
+	b.enabled = true
+	b.solo = true
+	var active := timeline.get_active_tracks()
+	_check(active.size() == 1 and active[0] == b, "solo invalidates the cache and wins")
+
+	b.solo = false
+	timeline.remove_track(a)
+	_check(timeline.get_active_tracks().size() == 1, "removing a track invalidates the cache")
+
+
+## The player resolves this path for every active track every frame; building it
+## per frame was pure allocation.
+func _test_property_path_cache() -> void:
+	var track := MotionTrack.new()
+	_check(track.get_property_path().is_empty(), "an unset property has no path")
+	track.property = "position:x"
+	_check(track.get_property_path() == NodePath("position:x"), "the path matches the property")
+	_check(track.get_property_path() == NodePath("position:x"), "a repeat call agrees")
+	track.property = "modulate:a"
+	_check(track.get_property_path() == NodePath("modulate:a"), "changing the property rebuilds it")
+
+
+## Regression: _time grew without bound, so `looped` could only ever fire on the
+## first crossing and get_time() reported nonsense on a looping timeline.
+func _test_player_loops_every_cycle() -> void:
+	var timeline := MotionTimeline.new()
+	timeline.duration = 1.0
+	timeline.loop_mode = MotionTimeline.LoopMode.LOOP
+
+	var root := Node2D.new()
+	get_root().add_child(root)
+	var player := MotionPlayer.new()
+	root.add_child(player)
+	player.root_node = NodePath("..")
+	player.timeline = timeline
+
+	var loops := [0]
+	player.looped.connect(func() -> void: loops[0] += 1)
+	player.play()
+	# ~4.1 timeline-seconds. Wrapping leaves a sub-step residue, so a cycle takes
+	# 11 steps of 0.1 rather than 10 — hence a range, not an exact count. The
+	# regression this guards is "1, ever", which no tolerance can hide.
+	for i in range(41):
+		player._process(0.1)
+
+	_check(loops[0] >= 3 and loops[0] <= 4,
+		"a looping timeline emits `looped` once per cycle (got %d over ~4 cycles)" % loops[0])
+	_check(player.get_time() <= timeline.duration,
+		"get_time stays inside the timeline (got %f)" % player.get_time())
+
+	# Ping-pong counts one cycle per full there-and-back.
+	_check(timeline.get_cycle(0.5) == 0, "cycle 0 before the first wrap")
+	_check(timeline.get_cycle(1.5) == 1, "cycle 1 after one loop")
+	timeline.loop_mode = MotionTimeline.LoopMode.PING_PONG
+	_check(timeline.get_cycle(1.5) == 0, "ping-pong is still mid-cycle on the way back")
+	_check(timeline.get_cycle(2.5) == 1, "ping-pong completes a cycle on return")
+	timeline.loop_mode = MotionTimeline.LoopMode.NONE
+	_check(timeline.get_cycle(99.0) == 0, "a non-looping timeline has no cycles")
+
+	root.queue_free()
+
+
+## Regression: finishing parked the playhead on `duration`, and seek clamped to
+## it — both ignoring an active loop region, so the player came to rest outside
+## the range it had just played.
+func _test_player_respects_play_range() -> void:
+	var timeline := MotionTimeline.new()
+	timeline.duration = 10.0
+	timeline.loop_region_enabled = true
+	timeline.loop_region_start = 2.0
+	timeline.loop_region_end = 4.0
+
+	var root := Node2D.new()
+	get_root().add_child(root)
+	var player := MotionPlayer.new()
+	root.add_child(player)
+	player.root_node = NodePath("..")
+	player.timeline = timeline
+
+	var done := [0]
+	player.finished.connect(func() -> void: done[0] += 1)
+	player.play(2.0)
+	for i in range(40):
+		player._process(0.1)
+
+	_check(done[0] == 1, "the region-limited timeline finishes once")
+	_close(player.get_time(), 4.0, "it comes to rest on the region end")
+	_check(not player.is_playing(), "and stops playing")
+
+	player.seek(9.0)
+	_close(player.get_time(), 4.0, "seek clamps to the region end")
+	player.seek(0.0)
+	_close(player.get_time(), 2.0, "seek clamps to the region start")
+	player.stop()
+	_close(player.get_time(), 2.0, "stop rewinds to the region start")
+
+	# Without a region the old behaviour is unchanged.
+	timeline.loop_region_enabled = false
+	player.seek(0.0)
+	_close(player.get_time(), 0.0, "no region means seek still reaches zero")
+	player.seek(99.0)
+	_close(player.get_time(), 10.0, "no region means seek still clamps to duration")
 
 	root.queue_free()

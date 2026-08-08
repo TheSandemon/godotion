@@ -204,16 +204,76 @@ so it passed. The bug lived entirely in the state a real user creates by
 clicking on things. Probe the gestures users actually perform, not the minimal
 path to the feature.
 
+## 2026-08-08 — v1.1.0, review pass
+
+A full read of every file for completeness, usefulness and logical defects,
+then all of it implemented. Details are in `CHANGELOG.md`; what matters for the
+next session is below.
+
+**The editor probe is committed.** `addons/godotion_probe/` is the throwaway
+harness from two earlier sessions, kept this time. It is an `EditorPlugin`
+enabled in `project.godot` that returns immediately from `_enter_tree` unless
+`--godotion-probe` appears in `OS.get_cmdline_user_args()`, so a normal editor
+session pays nothing for it. Run:
+
+    .\Godot_v4.7-stable_win64_console.exe --headless --editor --path . -- --godotion-probe
+
+45 assertions, exit code 1 on failure (verified by deliberately breaking one —
+worth re-verifying if the harness ever changes, because a probe that cannot fail
+makes CI worse than useless). It waits `WARMUP_FRAMES` before touching anything:
+plugins enter the tree before the editor has built the bottom panel, and a
+single `call_deferred` is too early.
+
+**Traps hit again, both already recorded above and both still worth the ink:**
+
+- The `preload`-without-`class_name` inference trap, third occurrence. The probe
+  typed its panel reference as `Node`, so every `:=` reaching through
+  `_panel._canvas` was a parse error pointing at the wrong line. Fixed by
+  preloading `timeline_panel.gd` / `timeline_canvas.gd` / `curve_canvas.gd` as
+  consts and typing the members with them — which also let `_find_panel` match
+  on `is TimelinePanel` instead of duck-typing on method names.
+- A parse error in an `EditorPlugin` script makes the headless editor hang with
+  *no output at all* rather than reporting the error, because nothing ever
+  reaches the code that calls `quit()`. Always run with `--quit-after N` as a
+  safety net while iterating on a probe; without it the symptom is
+  indistinguishable from an infinite loop.
+
+**Don't call `Control._draw()` directly from a probe.** The engine rejects every
+draw call outside a real `NOTIFICATION_DRAW`. Call the state-building helper
+(`curve_canvas._refresh_ranges()`) instead — hit-testing needs the ranges, not
+the pixels.
+
+**Commit semantics worth remembering when writing probes:** the canvases move
+things live and the panel registers the undo step with `commit_action(false)`,
+so a probe that calls a panel handler *without* first applying the change the
+way the canvas would will assert against an unchanged value. Mimic the gesture,
+not just the handler.
+
+**New core seam.** `MotionTimeline.resolve_move_target(track, before)` converts
+"put this track before that one" into the raw index `move_track` wants. Reorder
+logic lives there, not in the UI, specifically so it is reachable from the
+headless suite.
+
+**Still deliberately not done:** restoring pre-preview poses on Stop. Unchanged
+reasoning — it conflicts with always-on auto-key. It is now at least documented
+in the README instead of being a surprise.
+
 ### Next session should
 
-1. Drive the panel by hand in a real editor. Layout and hit-zone ergonomics are
-   still the untested part — the gutter packs three 12px toggles plus an icon
-   into 248px, and no human has dragged a bezier handle with a mouse.
+1. **Drive the panel by hand in a real editor.** Still the outstanding item, and
+   now the only one that no automated pass can reach: layout and hit-zone
+   ergonomics. The gutter packs three 12px toggles plus an icon into 248px, and
+   no human has dragged a bezier handle — or the new vertical value drag — with
+   a mouse. The scrollbars added in v1.1.0 are likewise unverified against a
+   real cursor.
 2. Reconsider whether always-on auto-key is the right default at all. Restricting
    it to the playhead removed the footgun, but an armed Record button would make
    the state explicit rather than inferred from a selection.
 3. Consider onion-skinning and a ripple/time-scale edit for the selection. Those
-   are the obvious remaining motion-graphics gaps.
+   are the obvious remaining motion-graphics gaps. Dragging a key between tracks
+   is another: the dope sheet only moves keys horizontally.
 4. `_process` on the panel runs every editor frame to poll auto-key. It early-
    returns when nothing is selected, but if the editor ever feels sluggish with
-   a large timeline open, that poll is the first thing to look at.
+   a large timeline open, that poll is the first thing to look at. The other
+   per-frame costs (row lists, curve value ranges, active-track lists, the
+   player's property probe) were all cached in v1.1.0.

@@ -44,6 +44,9 @@ var _time: float = 0.0
 var _playing: bool = false
 var _node_cache: Dictionary = {}
 var _warned_paths: Dictionary = {}
+## Properties already probed for existence, successes included, so a healthy
+## track costs no extra lookup after the first frame.
+var _probed_paths: Dictionary = {}
 ## Tracks already checked for a layout conflict, so the warning fires once.
 var _checked_tracks: Dictionary = {}
 
@@ -60,21 +63,27 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	if not _playing or timeline == null:
 		return
-	var previous := _time
 	_time += delta * speed_scale
 
 	if timeline.is_finished(_time):
-		_time = timeline.duration
+		# The end of the *play range*, which is the loop region when one is set —
+		# parking on `duration` left the playhead outside the range it just played.
+		_time = timeline.get_play_range().y
 		apply_at(_time)
 		stop(false)
+		time_changed.emit(_time)
 		finished.emit()
 		return
 
-	if timeline.loop_mode != MotionTimeline.LoopMode.NONE and _time >= timeline.duration and previous < timeline.duration:
-		looped.emit()
-
+	# Wrapping is done here, not only inside apply_at: leaving _time to grow
+	# without bound made get_time() meaningless on a looping timeline and let
+	# `looped` fire only on the first crossing, never once per cycle.
+	var cycle := timeline.get_cycle(_time)
+	_time = timeline.wrap_time(_time)
 	apply_at(_time)
 	time_changed.emit(_time)
+	if cycle > 0:
+		looped.emit()
 
 
 ## Current playhead position in seconds.
@@ -90,8 +99,10 @@ func play(from: float = -1.0) -> void:
 	if timeline == null:
 		push_warning("MotionPlayer '%s' has no timeline assigned." % name)
 		return
-	if from >= 0.0:
-		_time = from
+	# Clamped into the play range so a loop region cannot start out of bounds,
+	# which would otherwise register as a completed cycle on the first frame.
+	var range_ := timeline.get_play_range()
+	_time = clampf(from if from >= 0.0 else _time, range_.x, range_.y)
 	_playing = true
 	set_process(true)
 	started.emit()
@@ -102,20 +113,24 @@ func pause() -> void:
 	set_process(false)
 
 
+## Stops playback. [param reset] rewinds to the start of the play range — the
+## loop region's start when one is active, not necessarily zero.
 func stop(reset: bool = true) -> void:
 	_playing = false
 	set_process(false)
 	if reset:
-		_time = 0.0
+		_time = timeline.get_play_range().x if timeline != null else 0.0
 		if apply_when_stopped:
 			apply_at(_time)
 
 
-## Moves the playhead without changing the play state.
+## Moves the playhead without changing the play state. Clamped to the play
+## range, so seeking on a region-limited timeline cannot land outside it.
 func seek(time: float, apply: bool = true) -> void:
 	if timeline == null:
 		return
-	_time = clampf(time, 0.0, timeline.duration)
+	var range_ := timeline.get_play_range()
+	_time = clampf(time, range_.x, range_.y)
 	if apply and (apply_when_stopped or _playing):
 		apply_at(_time)
 	time_changed.emit(_time)
@@ -144,13 +159,18 @@ func apply_at(time: float) -> void:
 func _apply_value(node: Node, track: MotionTrack, value: Variant) -> void:
 	# set_indexed handles both plain properties and sub-paths like "position:x".
 	# It fails silently on unknown paths, so we probe once and warn.
-	var path := NodePath(track.property)
-	if not _warned_paths.has(track.property):
-		var current: Variant = node.get_indexed(path)
-		if current == null:
+	#
+	# "Once" means once: the cache used to record only failures, so a healthy
+	# track re-ran get_indexed every frame forever. The path is cached on the
+	# track for the same reason — building it here allocated per track per frame.
+	var path := track.get_property_path()
+	if not _probed_paths.has(track.property):
+		_probed_paths[track.property] = true
+		if node.get_indexed(path) == null:
 			_warned_paths[track.property] = true
 			push_warning("Godotion: node '%s' has no property '%s'." % [node.name, track.property])
-			return
+	if _warned_paths.has(track.property):
+		return
 	if not _checked_tracks.has(track):
 		_checked_tracks[track] = true
 		var conflict := describe_layout_conflict(node, track.property)
@@ -217,6 +237,7 @@ func _resolve_node(root: Node, path: NodePath) -> Node:
 func invalidate_cache() -> void:
 	_node_cache.clear()
 	_warned_paths.clear()
+	_probed_paths.clear()
 	_checked_tracks.clear()
 
 

@@ -75,8 +75,10 @@ static func apply(interp: int, t: float) -> float:
 ##
 ## [param out_handle] is the outgoing handle of the left key and
 ## [param in_handle] the incoming handle of the right key. Both are stored in
-## (time, value) space; this function expects them already normalised by the
-## segment duration and value delta.
+## (time, value) space. Callers must normalise [code]x[/code] by the segment
+## duration; [code]y[/code] is already a fraction of the segment's value delta
+## and is used as-is, which is why the presets are authored as CSS-style
+## fractions rather than in the property's own units.
 static func bezier_weight(out_handle: Vector2, in_handle: Vector2, t: float) -> float:
 	var p1 := Vector2(clampf(out_handle.x, 0.0, 1.0), out_handle.y)
 	var p2 := Vector2(clampf(1.0 + in_handle.x, 0.0, 1.0), 1.0 + in_handle.y)

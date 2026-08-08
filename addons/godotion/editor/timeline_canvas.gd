@@ -14,7 +14,12 @@ signal keys_dragged(tracks: Array, keys: Array, old_times: Array, new_times: Arr
 signal track_enable_toggled(track: MotionTrack, enabled: bool)
 signal track_solo_toggled(track: MotionTrack, solo: bool)
 signal track_lock_toggled(track: MotionTrack, locked: bool)
-signal tracks_reordered(track: MotionTrack, to_index: int)
+## Reports the drop as "put [param track] immediately before [param before]",
+## with a null [param before] meaning "at the end". Deliberately not a row
+## index: rows are the filtered, null-free view, and feeding that number to
+## [method MotionTimeline.move_track] — which indexes the raw array — reordered
+## to the wrong slot whenever a filter was set or the array had a hole.
+signal tracks_reordered(track: MotionTrack, before: MotionTrack)
 signal delete_requested()
 signal key_double_clicked(track: MotionTrack, key: MotionKey)
 signal track_context_requested(track: MotionTrack, at: Vector2)
@@ -43,11 +48,12 @@ var timeline: MotionTimeline:
 	set(v):
 		if timeline == v:
 			return
-		if timeline != null and timeline.changed.is_connected(queue_redraw):
-			timeline.changed.disconnect(queue_redraw)
+		if timeline != null and timeline.changed.is_connected(_on_timeline_changed):
+			timeline.changed.disconnect(_on_timeline_changed)
 		timeline = v
 		if timeline != null:
-			timeline.changed.connect(queue_redraw)
+			timeline.changed.connect(_on_timeline_changed)
+		_rows_dirty = true
 		queue_redraw()
 
 ## Scene root used to resolve node paths for icon lookup.
@@ -60,6 +66,7 @@ var root_node: Node = null:
 var filter_text: String = "":
 	set(v):
 		filter_text = v
+		_rows_dirty = true
 		queue_redraw()
 
 var _drag_mode := DragMode.NONE
@@ -77,6 +84,18 @@ var _region_edge := 0
 var _last_click_key: MotionKey = null
 var _last_click_msec := 0
 
+## Cached result of [method rows]. It was recomputed — and reallocated — by
+## every draw pass and every hit test, a dozen times a frame.
+var _rows_cache: Array[MotionTrack] = []
+var _rows_dirty := true
+
+var _h_scroll: HScrollBar
+var _v_scroll: VScrollBar
+## Guards the two-way scrollbar/view binding against feeding itself.
+var _syncing := false
+
+const SCROLL_W := 12.0
+
 enum DragMode { NONE, SCRUB, KEYS, PAN, BOX, MARKER, ROW, REGION }
 
 
@@ -84,6 +103,85 @@ func _ready() -> void:
 	focus_mode = Control.FOCUS_ALL
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	custom_minimum_size = Vector2(480, 160)
+	_build_scrollbars()
+
+
+## Wheel and middle-drag were the only way to move around, which is not
+## discoverable and gives no sense of how much timeline lies off-screen.
+func _build_scrollbars() -> void:
+	_h_scroll = HScrollBar.new()
+	_h_scroll.anchor_left = 0.0
+	_h_scroll.anchor_right = 1.0
+	_h_scroll.anchor_top = 1.0
+	_h_scroll.anchor_bottom = 1.0
+	_h_scroll.offset_left = GUTTER_W
+	_h_scroll.offset_right = -SCROLL_W
+	_h_scroll.offset_top = -SCROLL_W
+	_h_scroll.offset_bottom = 0.0
+	_h_scroll.value_changed.connect(_on_h_scroll)
+	add_child(_h_scroll)
+
+	_v_scroll = VScrollBar.new()
+	_v_scroll.anchor_left = 1.0
+	_v_scroll.anchor_right = 1.0
+	_v_scroll.anchor_top = 0.0
+	_v_scroll.anchor_bottom = 1.0
+	_v_scroll.offset_left = -SCROLL_W
+	_v_scroll.offset_right = 0.0
+	_v_scroll.offset_top = RULER_H
+	_v_scroll.offset_bottom = -SCROLL_W
+	_v_scroll.value_changed.connect(_on_v_scroll)
+	add_child(_v_scroll)
+
+
+func _on_timeline_changed() -> void:
+	_rows_dirty = true
+	queue_redraw()
+
+
+func _on_h_scroll(value: float) -> void:
+	if _syncing or view == null:
+		return
+	view.pan_time = maxf(0.0, value)
+	view.notify_view_changed()
+	queue_redraw()
+
+
+func _on_v_scroll(value: float) -> void:
+	if _syncing or view == null:
+		return
+	view.v_offset = clampf(value, 0.0, max_v_offset())
+	view.notify_view_changed()
+	queue_redraw()
+
+
+## Pushes the current zoom/pan into the bars. Called from [method _draw], which
+## is where every gesture converges, rather than from each of them.
+func _sync_scrollbars() -> void:
+	if _syncing or view == null or _h_scroll == null:
+		return
+	_syncing = true
+	var visible_span := maxf(0.01, lane_width() / view.pixels_per_second)
+	var keyed: float = timeline.get_keyed_length() if timeline != null else 0.0
+	var total: float = maxf(timeline.duration if timeline != null else 0.0, keyed)
+	_h_scroll.min_value = 0.0
+	_h_scroll.max_value = maxf(total + visible_span * 0.25, visible_span)
+	_h_scroll.page = visible_span
+	_h_scroll.value = view.pan_time
+	_h_scroll.visible = _h_scroll.max_value > visible_span
+
+	var lane_h := maxf(1.0, size.y - RULER_H - SCROLL_W)
+	_v_scroll.min_value = 0.0
+	_v_scroll.max_value = maxf(content_height(), lane_h)
+	_v_scroll.page = lane_h
+	_v_scroll.value = view.v_offset
+	_v_scroll.visible = content_height() > lane_h
+	_syncing = false
+
+
+## Width of the lane area, excluding the gutter and the vertical scrollbar.
+func lane_width() -> float:
+	return maxf(64.0, size.x - GUTTER_W - SCROLL_W)
 
 
 # -- coordinate helpers -------------------------------------------------------
@@ -101,15 +199,19 @@ func row_y(index: int) -> float:
 
 
 ## Rows map to the filtered, null-free track view — never to raw indices into
-## [member MotionTimeline.tracks].
+## [member MotionTimeline.tracks]. Cached; [member _rows_dirty] is set by the
+## timeline's own [signal Resource.changed] and by a filter change.
 func rows() -> Array[MotionTrack]:
+	if not _rows_dirty:
+		return _rows_cache
 	var out: Array[MotionTrack] = []
-	if timeline == null:
-		return out
-	for track in timeline.get_valid_tracks():
-		if _matches_filter(track):
-			out.append(track)
-	return out
+	if timeline != null:
+		for track in timeline.get_valid_tracks():
+			if _matches_filter(track):
+				out.append(track)
+	_rows_cache = out
+	_rows_dirty = false
+	return _rows_cache
 
 
 func _matches_filter(track: MotionTrack) -> bool:
@@ -126,7 +228,7 @@ func content_height() -> float:
 
 
 func max_v_offset() -> float:
-	return maxf(0.0, content_height() - (size.y - RULER_H))
+	return maxf(0.0, content_height() - (size.y - RULER_H - SCROLL_W))
 
 
 # -- drawing ------------------------------------------------------------------
@@ -141,6 +243,7 @@ func _draw() -> void:
 	var accent := GodotionTheme.color(&"accent_color", Color("4b9fea"))
 
 	draw_rect(Rect2(Vector2.ZERO, size), bg)
+	_sync_scrollbars()
 
 	if timeline == null:
 		var msg := "Select a MotionPlayer, or create a timeline to begin."
@@ -282,9 +385,13 @@ func _draw_tracks(font: Font, fsize: int, text_col: Color, line_col: Color) -> v
 				continue
 			_draw_key(Vector2(x, mid), accent, view.is_selected(key), key.interp)
 
-		# Drop indicator while reordering rows.
-		if _drag_mode == DragMode.ROW and _drag_row_to == i:
-			draw_line(Vector2(0, y), Vector2(size.x, y), Color(1, 1, 1, 0.7), 2.0)
+		# Drop indicator while reordering rows. A target one past the last row
+		# means "drop at the end", drawn on that row's bottom edge.
+		if _drag_mode == DragMode.ROW:
+			if _drag_row_to == i:
+				draw_line(Vector2(0, y), Vector2(size.x, y), Color(1, 1, 1, 0.7), 2.0)
+			elif _drag_row_to == track_rows.size() and i == track_rows.size() - 1:
+				draw_line(Vector2(0, y + ROW_H), Vector2(size.x, y + ROW_H), Color(1, 1, 1, 0.7), 2.0)
 
 
 ## Key glyphs encode interpolation, so the mode is readable without clicking:
@@ -694,7 +801,12 @@ func _handle_motion(event: InputEventMouseMotion) -> void:
 			queue_redraw()
 			accept_event()
 		DragMode.ROW:
+			# Below the last row is a legitimate target — "move to the end" —
+			# not a miss to be ignored.
 			var row := _row_at(event.position)
+			if row < 0 and event.position.y > RULER_H \
+					and event.position.y + view.v_offset - RULER_H > content_height():
+				row = rows().size()
 			if row >= 0 and row != _drag_row_to:
 				_drag_row_to = row
 				_drag_moved = true
@@ -780,7 +892,12 @@ func _finish_drag() -> void:
 				timeline.sort_markers()
 		DragMode.ROW:
 			if _drag_moved and _drag_row_track != null:
-				tracks_reordered.emit(_drag_row_track, _drag_row_to)
+				# Resolve the row to the track it names before leaving this
+				# script — row indices mean nothing to the timeline.
+				var order := rows()
+				var before: MotionTrack = order[_drag_row_to] if _drag_row_to >= 0 and _drag_row_to < order.size() else null
+				if before != _drag_row_track:
+					tracks_reordered.emit(_drag_row_track, before)
 		DragMode.REGION:
 			if _drag_moved:
 				loop_region_changed.emit(timeline.loop_region_start, timeline.loop_region_end)
@@ -820,7 +937,7 @@ func _set_playhead_from_x(x: float) -> void:
 func zoom_to_fit() -> void:
 	if timeline == null:
 		return
-	var lane_w := maxf(64.0, size.x - GUTTER_W - 16.0)
+	var lane_w := lane_width() - 4.0
 	view.pixels_per_second = clampf(lane_w / maxf(0.1, timeline.duration), view.MIN_PPS, view.MAX_PPS)
 	view.pan_time = 0.0
 	view.notify_view_changed()
@@ -842,7 +959,7 @@ func zoom_to_selection() -> void:
 		low = minf(low, t)
 		high = maxf(high, t)
 	var span := maxf(0.05, high - low)
-	var lane_w := maxf(64.0, size.x - GUTTER_W - 16.0)
+	var lane_w := lane_width() - 4.0
 	view.pixels_per_second = clampf(lane_w / (span * 1.15), view.MIN_PPS, view.MAX_PPS)
 	view.pan_time = maxf(0.0, low - span * 0.075)
 	view.notify_view_changed()

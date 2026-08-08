@@ -19,6 +19,19 @@ enum TrackMenu { DELETE, DUPLICATE, OFFSET, SELECT_KEYS, CLEAR_KEYS }
 ## How close a selected key must sit to the playhead to absorb an auto-key.
 const AUTOKEY_EPSILON := 0.0005
 
+## Preview speed multipliers, and the index of the 1x entry.
+const PREVIEW_SPEEDS := [0.25, 0.5, 1.0, 2.0]
+const PREVIEW_SPEED_NAMES := ["0.25x", "0.5x", "1x", "2x"]
+const PREVIEW_SPEED_DEFAULT := 2
+
+## How long a status message stays up.
+const STATUS_SECONDS := 4.0
+
+## Interpolation labels, indexed by [enum MotionKey.Interp]. The three eases are
+## named for the curve they are — cubic — so they no longer read as synonyms of
+## the CSS-named bezier presets, which are a different thing entirely.
+const INTERP_NAMES := ["Constant", "Linear", "Cubic In", "Cubic Out", "Cubic In-Out", "Bezier"]
+
 var undo_redo: EditorUndoRedoManager
 
 var _player: MotionPlayer
@@ -38,9 +51,11 @@ var _loop_button: Button
 var _region_button: Button
 var _frames_button: Button
 var _curve_button: Button
+var _normalize_button: Button
 var _save_button: Button
 var _interp_picker: OptionButton
 var _preset_picker: OptionButton
+var _speed_picker: OptionButton
 var _duration_spin: SpinBox
 var _fps_spin: SpinBox
 var _filter_edit: LineEdit
@@ -48,6 +63,11 @@ var _time_label: Label
 ## Readout of the selected key's value, which is otherwise invisible.
 var _key_label: Label
 var _title_label: Label
+## Transient feedback line. Several actions used to succeed or decline in
+## silence — Save on a built-in resource in particular did the right thing and
+## looked broken.
+var _status_label: Label
+var _status_timer: Timer
 
 var _add_dialog: AddTrackDialog
 var _track_menu: PopupMenu
@@ -75,8 +95,34 @@ func _ready() -> void:
 	_build_toolbar()
 	_build_views()
 	_build_dialogs()
+
+	_status_timer = Timer.new()
+	_status_timer.one_shot = true
+	_status_timer.wait_time = STATUS_SECONDS
+	_status_timer.timeout.connect(func() -> void: _status_label.text = "")
+	add_child(_status_timer)
+
 	set_process(true)
 	_refresh_controls()
+
+
+## Shortcuts require the focus owner to sit inside the panel, and nothing in the
+## toolbar takes focus. Without this the panel could be open, visible and
+## focused-looking while every shortcut silently did nothing.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and is_visible_in_tree() and _canvas != null:
+		var target: Control = _curve if _curve.visible else _canvas
+		target.call_deferred("grab_focus")
+
+
+## Shows a transient message in the toolbar.
+func _status(message: String, error: bool = false) -> void:
+	if _status_label == null:
+		return
+	_status_label.text = message
+	_status_label.add_theme_color_override("font_color",
+		Color("e06c75") if error else Color("8fd694"))
+	_status_timer.start()
 
 
 # -- construction -------------------------------------------------------------
@@ -98,6 +144,14 @@ func _build_toolbar() -> void:
 	_loop_button = _make_button(bar, "", &"Loop", "Loop the editor preview.")
 	_loop_button.toggle_mode = true
 
+	_speed_picker = OptionButton.new()
+	_speed_picker.tooltip_text = "Preview playback speed. Does not change the MotionPlayer's own speed_scale."
+	_speed_picker.custom_minimum_size.x = 72
+	for label in PREVIEW_SPEED_NAMES:
+		_speed_picker.add_item(label)
+	_speed_picker.select(PREVIEW_SPEED_DEFAULT)
+	bar.add_child(_speed_picker)
+
 	bar.add_child(VSeparator.new())
 
 	_key_button = _make_button(bar, "Key", &"Key",
@@ -113,7 +167,10 @@ func _build_toolbar() -> void:
 	_interp_picker = OptionButton.new()
 	_interp_picker.tooltip_text = "Interpolation of the selected keys."
 	_interp_picker.custom_minimum_size.x = 116
-	for name in ["Constant", "Linear", "Ease In", "Ease Out", "Ease In-Out", "Bezier"]:
+	# Named for the curve they actually are. They used to be "Ease In/Out",
+	# which collided word-for-word with the CSS presets one dropdown along —
+	# same words, different curves, no way to tell which you were getting.
+	for name in INTERP_NAMES:
 		_interp_picker.add_item(name)
 	_interp_picker.item_selected.connect(_on_interp_selected)
 	bar.add_child(_interp_picker)
@@ -142,6 +199,11 @@ func _build_toolbar() -> void:
 	_curve_button = _make_button(bar, "Curves", &"EditBezier", "Switch between the dope sheet and the value graph.")
 	_curve_button.toggle_mode = true
 	_curve_button.toggled.connect(_on_curve_toggled)
+
+	_normalize_button = _make_button(bar, "Norm", &"",
+		"Scale each curve to its own value range, so a 0..1 track is readable next to a 0..600 one.")
+	_normalize_button.toggle_mode = true
+	_normalize_button.toggled.connect(func(on: bool) -> void: _curve.normalize = on)
 
 	bar.add_child(VSeparator.new())
 
@@ -182,7 +244,11 @@ func _build_toolbar() -> void:
 	_filter_edit = LineEdit.new()
 	_filter_edit.placeholder_text = "Track or property…"
 	_filter_edit.custom_minimum_size.x = 160
-	_filter_edit.text_changed.connect(func(t: String) -> void: _canvas.filter_text = t)
+	# Both views filter, or switching views silently changes what you are
+	# looking at while the filter box still claims otherwise.
+	_filter_edit.text_changed.connect(func(t: String) -> void:
+		_canvas.filter_text = t
+		_curve.filter_text = t)
 	bar2.add_child(_filter_edit)
 
 	_time_label = Label.new()
@@ -195,6 +261,11 @@ func _build_toolbar() -> void:
 	_key_label.add_theme_color_override("font_color", Color("ffd166"))
 	_key_label.tooltip_text = "The selected key: property, value, time and interpolation. '● REC' means it sits at the playhead and will absorb viewport moves."
 	bar2.add_child(_key_label)
+
+	bar2.add_child(VSeparator.new())
+	_status_label = Label.new()
+	_status_label.add_theme_color_override("font_color", Color("8fd694"))
+	bar2.add_child(_status_label)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -258,6 +329,7 @@ func _build_views() -> void:
 
 	_curve.handles_dragged.connect(_on_handles_dragged)
 	_curve.keys_dragged.connect(_on_keys_dragged)
+	_curve.keys_revalued.connect(_on_keys_revalued)
 	_curve.delete_requested.connect(_on_delete_pressed)
 
 
@@ -381,6 +453,7 @@ func _refresh_controls() -> void:
 	_duration_spin.editable = has_timeline
 	_fps_spin.editable = has_timeline
 	_save_button.disabled = not has_timeline
+	_normalize_button.disabled = not _curve.visible
 	_play_button.text = "Pause" if _previewing else "Play"
 
 	if has_selection:
@@ -437,14 +510,9 @@ static func _format_value(value: Variant) -> String:
 
 
 static func _interp_name(interp: int) -> String:
-	match interp:
-		MotionKey.Interp.CONSTANT: return "Constant"
-		MotionKey.Interp.LINEAR: return "Linear"
-		MotionKey.Interp.EASE_IN: return "Ease In"
-		MotionKey.Interp.EASE_OUT: return "Ease Out"
-		MotionKey.Interp.EASE_IN_OUT: return "Ease In-Out"
-		MotionKey.Interp.BEZIER: return "Bezier"
-	return "?"
+	if interp < 0 or interp >= INTERP_NAMES.size():
+		return "?"
+	return INTERP_NAMES[interp]
 
 
 # -- selection ----------------------------------------------------------------
@@ -470,6 +538,10 @@ func _on_curve_toggled(on: bool) -> void:
 	_canvas.visible = not on
 	_curve.visible = on
 	_curve.queue_redraw()
+	_refresh_controls()
+	# Focus follows the visible view, so Delete and the shortcuts keep working
+	# across the toggle.
+	(_curve if on else _canvas).call_deferred("grab_focus")
 
 
 # -- editor preview -----------------------------------------------------------
@@ -482,7 +554,7 @@ func _process(delta: float) -> void:
 
 func _advance_preview(delta: float) -> void:
 	var range_ := _timeline.get_play_range()
-	var t := _view.playhead + delta
+	var t: float = _view.playhead + delta * _preview_speed()
 	if not _loop_button.button_pressed and _timeline.is_finished(t):
 		_view.playhead = range_.y
 		_apply_preview()
@@ -490,6 +562,15 @@ func _advance_preview(delta: float) -> void:
 		return
 	_view.playhead = _timeline.wrap_time(t) if _loop_button.button_pressed else minf(t, range_.y)
 	_apply_preview()
+
+
+## Editor-preview speed only. The player's own [member MotionPlayer.speed_scale]
+## is left alone: it is scene data, and scrubbing must not rewrite it.
+func _preview_speed() -> float:
+	if _speed_picker == null:
+		return 1.0
+	var index := clampi(_speed_picker.selected, 0, PREVIEW_SPEEDS.size() - 1)
+	return PREVIEW_SPEEDS[index]
 
 
 func _set_previewing(on: bool) -> void:
@@ -676,6 +757,22 @@ func _on_keys_dragged(tracks: Array, keys: Array, old_times: Array, new_times: A
 		undo_redo.add_do_method(track, "sort_keys")
 		undo_redo.add_undo_method(track, "sort_keys")
 	undo_redo.commit_action(false)
+	# What the playhead samples just changed; show it rather than waiting for
+	# the next scrub.
+	_apply_preview()
+	_canvas.queue_redraw()
+	_curve.queue_redraw()
+
+
+## Vertical drags in the curve view. The canvas already moved the value live, so
+## the action is registered symmetrically with the do side already applied.
+func _on_keys_revalued(keys: Array, olds: Array, news: Array) -> void:
+	undo_redo.create_action("Godotion: Edit Key Value")
+	for i in range(keys.size()):
+		undo_redo.add_do_property(keys[i], "value", news[i])
+		undo_redo.add_undo_property(keys[i], "value", olds[i])
+	undo_redo.commit_action(false)
+	_apply_preview()
 	_canvas.queue_redraw()
 	_curve.queue_redraw()
 
@@ -1034,11 +1131,16 @@ func _on_offset_confirmed() -> void:
 	_canvas.queue_redraw()
 
 
-func _on_tracks_reordered(track: MotionTrack, to_index: int) -> void:
+## The canvas names the track to drop in front of, never a row number: rows are
+## the filtered, null-free view, while [method MotionTimeline.move_track] splices
+## the raw array. Mixing the two reordered to the wrong slot whenever a filter
+## was set or the array had a hole in it.
+func _on_tracks_reordered(track: MotionTrack, before: MotionTrack) -> void:
 	if _timeline == null:
 		return
 	var from_index := _timeline.tracks.find(track)
-	if from_index < 0 or from_index == to_index:
+	var to_index := _timeline.resolve_move_target(track, before)
+	if from_index < 0 or to_index < 0:
 		return
 	undo_redo.create_action("Godotion: Reorder Tracks")
 	undo_redo.add_do_method(_timeline, "move_track", from_index, to_index)
@@ -1084,7 +1186,10 @@ func _on_tracks_requested(nodes: Array, property: String) -> void:
 		new_tracks.append(track)
 
 	if not skipped.is_empty():
+		# A push_warning goes to the Output dock, which most users never have
+		# open — say it where they are looking.
 		push_warning("Godotion: skipped %s — no '%s' property." % [", ".join(skipped), property])
+		_status("Skipped %s — no '%s' property." % [", ".join(skipped), property], true)
 	if new_tracks.is_empty():
 		return
 	undo_redo.create_action("Godotion: Add Track")
@@ -1106,7 +1211,11 @@ func _on_save_pressed() -> void:
 	# be saved by saving the scene instead.
 	if _timeline.resource_path.is_empty() or _timeline.resource_path.contains("::"):
 		EditorInterface.mark_scene_as_unsaved()
+		_status("Built-in timeline — marked the scene dirty. Save the scene (Ctrl+S).")
 		return
 	var err := ResourceSaver.save(_timeline, _timeline.resource_path)
 	if err != OK:
 		push_error("Godotion: failed to save '%s' (error %d)." % [_timeline.resource_path, err])
+		_status("Save failed (error %d) — see Output." % err, true)
+		return
+	_status("Saved %s" % _timeline.resource_path.get_file())

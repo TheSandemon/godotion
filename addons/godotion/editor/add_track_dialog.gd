@@ -19,8 +19,23 @@ const GodotionTheme := preload("res://addons/godotion/editor/godotion_theme.gd")
 ## [MotionTrack] cannot interpolate it meaningfully.
 const ANIMATABLE_TYPES := [
 	TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_VECTOR2, TYPE_VECTOR3, TYPE_VECTOR4,
+	TYPE_VECTOR2I, TYPE_VECTOR3I, TYPE_VECTOR4I, TYPE_RECT2,
 	TYPE_COLOR, TYPE_QUATERNION, TYPE_TRANSFORM2D, TYPE_TRANSFORM3D,
 ]
+
+## Sub-properties offered per type, so a single axis or channel can be keyed on
+## its own. Keying one float is what makes the curve view usable, so every
+## type that has components gets them listed — not just Vector2/3 and Color.
+const COMPONENTS := {
+	TYPE_VECTOR2: ["x", "y"],
+	TYPE_VECTOR2I: ["x", "y"],
+	TYPE_VECTOR3: ["x", "y", "z"],
+	TYPE_VECTOR3I: ["x", "y", "z"],
+	TYPE_VECTOR4: ["x", "y", "z", "w"],
+	TYPE_VECTOR4I: ["x", "y", "z", "w"],
+	TYPE_QUATERNION: ["x", "y", "z", "w"],
+	TYPE_COLOR: ["r", "g", "b", "a"],
+}
 
 var _node_tree: Tree
 var _property_picker: OptionButton
@@ -222,19 +237,8 @@ static func collect_animatable_properties(node: Node) -> PackedStringArray:
 			continue
 		var bucket := preferred if PREFERRED.has(name) else rest
 		bucket.append(name)
-		match type:
-			TYPE_VECTOR2:
-				bucket.append(name + ":x")
-				bucket.append(name + ":y")
-			TYPE_VECTOR3:
-				bucket.append(name + ":x")
-				bucket.append(name + ":y")
-				bucket.append(name + ":z")
-			TYPE_COLOR:
-				bucket.append(name + ":r")
-				bucket.append(name + ":g")
-				bucket.append(name + ":b")
-				bucket.append(name + ":a")
+		for component in COMPONENTS.get(type, []):
+			bucket.append("%s:%s" % [name, component])
 
 	# Emit PREFERRED in its own order rather than the node's.
 	var out := PackedStringArray()

@@ -48,10 +48,20 @@ func _validate_property(property: Dictionary) -> void:
 		emit_changed()
 
 ## Incoming bezier handle, in (seconds, value-fraction) offsets from this key.
-@export var in_handle: Vector2 = Vector2(-0.25, 0.0)
+##
+## Emits [signal Resource.changed] like every other member: without a setter an
+## inspector-side handle edit changed the curve but repainted nothing, which is
+## the one propagation gap the rest of this class exists to close.
+@export var in_handle: Vector2 = Vector2(-0.25, 0.0):
+	set(v):
+		in_handle = v
+		emit_changed()
 
 ## Outgoing bezier handle, in (seconds, value-fraction) offsets from this key.
-@export var out_handle: Vector2 = Vector2(0.25, 0.0)
+@export var out_handle: Vector2 = Vector2(0.25, 0.0):
+	set(v):
+		out_handle = v
+		emit_changed()
 
 
 func duplicate_key() -> MotionKey:

@@ -73,6 +73,10 @@ enum LoopMode {
 ## Null-free view of [member tracks].
 var _valid_tracks: Array[MotionTrack] = []
 var _valid_markers: Array[MotionMarker] = []
+## Cached result of [method get_active_tracks], which the player calls every
+## frame. Invalidated by any change that could alter solo, enable or property.
+var _active_cache: Array[MotionTrack] = []
+var _active_dirty: bool = true
 
 
 ## Null-free tracks. Always read through this rather than [member tracks].
@@ -82,7 +86,12 @@ func get_valid_tracks() -> Array[MotionTrack]:
 
 ## Refreshes the null-free view and re-subscribes to each track's [signal
 ## Resource.changed], so edits made in the inspector propagate up to the panel.
+## Subscriptions are dropped first: a track removed from the array must stop
+## repainting this timeline, and a stale connection also keeps it alive.
 func _rebuild_valid_tracks() -> void:
+	for track in _valid_tracks:
+		if track != null and track.changed.is_connected(_on_track_changed):
+			track.changed.disconnect(_on_track_changed)
 	_valid_tracks = []
 	for track in tracks:
 		if track == null:
@@ -90,10 +99,12 @@ func _rebuild_valid_tracks() -> void:
 		_valid_tracks.append(track)
 		if not track.changed.is_connected(_on_track_changed):
 			track.changed.connect(_on_track_changed)
+	_active_dirty = true
 	emit_changed()
 
 
 func _on_track_changed() -> void:
+	_active_dirty = true
 	emit_changed()
 
 
@@ -104,6 +115,9 @@ func get_valid_markers() -> Array[MotionMarker]:
 
 ## Keeps [member markers] ordered by time and refreshes the null-free view.
 func sort_markers() -> void:
+	for marker in _valid_markers:
+		if marker != null and marker.changed.is_connected(_on_track_changed):
+			marker.changed.disconnect(_on_track_changed)
 	markers.sort_custom(_compare_markers)
 	_valid_markers = []
 	for marker in markers:
@@ -156,7 +170,12 @@ func has_solo() -> bool:
 
 
 ## Tracks that should actually be written this frame, honouring solo and enable.
+##
+## The result is cached: the player calls this every frame, and rebuilding an
+## array per frame is pure garbage. Any track change invalidates it.
 func get_active_tracks() -> Array[MotionTrack]:
+	if not _active_dirty:
+		return _active_cache
 	var soloing := has_solo()
 	var out: Array[MotionTrack] = []
 	for track in _valid_tracks:
@@ -167,7 +186,9 @@ func get_active_tracks() -> Array[MotionTrack]:
 				out.append(track)
 		elif track.enabled:
 			out.append(track)
-	return out
+	_active_cache = out
+	_active_dirty = false
+	return _active_cache
 
 
 ## Effective playback range: the loop region when one is active, else the whole
@@ -209,6 +230,31 @@ func move_track(from_index: int, to_index: int) -> bool:
 	tracks.insert(target, track)
 	_rebuild_valid_tracks()
 	return true
+
+
+## Raw index that [method move_track] needs in order to land [param track]
+## immediately before [param before] — or at the end when [param before] is
+## null. Returns -1 when the move is impossible or a no-op.
+##
+## This exists because the editor names a *track* to drop in front of, while
+## [method move_track] splices raw indices. Converting between the two by hand
+## in the UI meant a row number from the filtered, null-free view was fed to an
+## array index, which reordered to the wrong slot whenever a filter was active
+## or the array had a hole. The conversion belongs here, where it is testable.
+func resolve_move_target(track: MotionTrack, before: MotionTrack) -> int:
+	var from_index := tracks.find(track)
+	if from_index < 0 or track == before:
+		return -1
+	var to_index := tracks.size() if before == null else tracks.find(before)
+	if to_index < 0:
+		return -1
+	# move_track removes before it inserts, so everything past the source slides
+	# down one: a target beyond the source has to come back by one to still land
+	# in front of the track it names.
+	if from_index < to_index:
+		to_index -= 1
+	to_index = clampi(to_index, 0, tracks.size() - 1)
+	return -1 if to_index == from_index else to_index
 
 
 func find_track(node_path: NodePath, property: String) -> MotionTrack:
@@ -260,6 +306,25 @@ func wrap_time(time: float) -> float:
 			var cycle := fposmod(time - start, span * 2.0)
 			return start + (cycle if cycle <= span else span * 2.0 - cycle)
 	return clampf(time, start, range_.y)
+
+
+## How many complete loop cycles have elapsed at [param time]. A [constant
+## LoopMode.PING_PONG] cycle is one full there-and-back, so both looping modes
+## count one cycle per return to the start — which is what [signal
+## MotionPlayer.looped] means.
+##
+## Returns 0 for a non-looping timeline, and can go negative for a time before
+## the play range starts.
+func get_cycle(time: float) -> int:
+	if loop_mode == LoopMode.NONE:
+		return 0
+	var range_ := get_play_range()
+	var span := range_.y - range_.x
+	if span <= 0.0:
+		return 0
+	if loop_mode == LoopMode.PING_PONG:
+		span *= 2.0
+	return floori((time - range_.x) / span)
 
 
 ## Returns [code]true[/code] once a non-looping timeline has run past its end.
