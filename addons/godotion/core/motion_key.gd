@@ -25,7 +25,10 @@ enum Interp {
 		emit_changed()
 
 ## Keyed value. Must match the type of the animated property.
-@export_storage var value: Variant = 0.0
+@export_storage var value: Variant = 0.0:
+	set(v):
+		value = v
+		emit_changed()
 
 ## Interpolation used for the segment starting at this key.
 @export var interp: Interp = Interp.LINEAR:

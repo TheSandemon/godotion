@@ -20,6 +20,7 @@ func _initialize() -> void:
 	_test_track_kinds()
 	_test_timeline_time()
 	_test_null_holes()
+	_test_key_removal()
 	_test_player_applies_to_scene()
 
 	print("")
@@ -233,6 +234,68 @@ func _test_null_holes() -> void:
 	timeline.changed.connect(func() -> void: notified[0] = true)
 	real.set_key(0.5, 5.0)
 	_check(notified[0], "track changes propagate to the timeline")
+
+
+## Regression: `remove_key` used to drop the key from `keys` without rebuilding
+## the `_valid_keys` view, so a deleted key kept drawing and kept being sampled.
+## This is the undo side of "Insert Keys" as well as the Delete button, so both
+## gestures appeared to do nothing.
+func _test_key_removal() -> void:
+	var track := MotionTrack.new()
+	track.property = "position:x"
+	track.set_key(0.0, 0.0)
+	var doomed := track.set_key(1.0, 100.0)
+
+	_check(track.remove_key(doomed), "remove_key reports success")
+	_check(track.keys.size() == 1, "removed key leaves the raw array")
+	_check(track.get_valid_keys().size() == 1, "removed key leaves the sampling view")
+	_check(track.sample(0.5) == 0.0, "sampling ignores the removed key")
+	_close(track.get_length(), 0.0, "length ignores the removed key")
+	_check(track.find_key_at(1.0) == null, "find_key_at ignores the removed key")
+
+	# Removing an unknown key must be a no-op, not a corruption.
+	var stranger := MotionKey.new()
+	_check(not track.remove_key(stranger), "removing an unknown key reports failure")
+	_check(track.get_valid_keys().size() == 1, "failed removal leaves the view intact")
+
+	# Re-adding is the undo path for a delete; it must restore sampling too.
+	track.add_key(doomed)
+	_check(track.get_valid_keys().size() == 2, "re-added key returns to the view")
+	_close(track.sample(0.5), 50.0, "re-added key is sampled again")
+
+	# Removing the last key returns the track to "no opinion".
+	track.remove_key(doomed)
+	track.remove_key(track.get_valid_keys()[0])
+	_check(track.get_valid_keys().is_empty(), "emptied track has no valid keys")
+	_check(track.sample(0.5) == null, "emptied track samples null")
+
+	# Re-keying a time must update the value in place, which is how the Key
+	# button records a new pose onto an existing key.
+	var rekeyed := MotionTrack.new()
+	rekeyed.property = "position:x"
+	rekeyed.set_key(0.0, 0.0)
+	rekeyed.set_key(1.0, 100.0)
+	rekeyed.set_key(1.0, 500.0)
+	_check(rekeyed.get_valid_keys().size() == 2, "re-keying does not add a key")
+	_check(rekeyed.find_key_at(1.0).value == 500.0, "re-keying updates the value")
+	_close(rekeyed.sample(0.5), 250.0, "re-keyed value is sampled")
+
+	# Editing a key's value must notify, or the panel keeps drawing stale state
+	# and the timeline never propagates the change upward.
+	var value_notified := [false]
+	var edited := MotionTrack.new()
+	var edited_key := edited.set_key(0.0, 1.0)
+	edited.changed.connect(func() -> void: value_notified[0] = true)
+	edited_key.value = 99.0
+	_check(value_notified[0], "editing a key value emits changed")
+
+	# Removal must notify so the panel and canvas repaint.
+	var notified := [false]
+	var watched := MotionTrack.new()
+	var key := watched.set_key(0.0, 1.0)
+	watched.changed.connect(func() -> void: notified[0] = true)
+	watched.remove_key(key)
+	_check(notified[0], "removal emits changed")
 
 
 func _test_player_applies_to_scene() -> void:

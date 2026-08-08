@@ -104,12 +104,23 @@ func get_valid_keys() -> Array[MotionKey]:
 
 ## Keeps [member keys] ordered by time and refreshes the null-free view.
 ## Called automatically by the mutators.
+##
+## Also re-subscribes to each key's [signal Resource.changed] — mirroring what
+## [MotionTimeline] does for its tracks — so an edit to a key's value, time or
+## interpolation propagates up to the panel and repaints it.
 func sort_keys() -> void:
 	keys.sort_custom(_compare_keys)
 	_valid_keys = []
 	for key in keys:
-		if key != null:
-			_valid_keys.append(key)
+		if key == null:
+			continue
+		_valid_keys.append(key)
+		if not key.changed.is_connected(_on_key_changed):
+			key.changed.connect(_on_key_changed)
+	emit_changed()
+
+
+func _on_key_changed() -> void:
 	emit_changed()
 
 
@@ -158,7 +169,9 @@ func remove_key(key: MotionKey) -> bool:
 	if idx < 0:
 		return false
 	keys.remove_at(idx)
-	emit_changed()
+	# sort_keys rebuilds the null-free view (and emits changed). Without it the
+	# removed key keeps being drawn and sampled until some other mutation.
+	sort_keys()
 	return true
 
 

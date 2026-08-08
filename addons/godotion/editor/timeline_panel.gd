@@ -64,7 +64,7 @@ func _build_toolbar() -> void:
 
 	bar.add_child(VSeparator.new())
 
-	_key_button = _make_button(bar, "Key", &"Key", "Insert keys at the playhead using each track's current scene value.")
+	_key_button = _make_button(bar, "Key", &"Key", "Key the playhead from each track's current scene value. Press again on an existing key to re-record it.")
 	_key_button.pressed.connect(_on_key_pressed)
 	_add_track_button = _make_button(bar, "Add Track", &"Add", "Add a track for the selected scene node.")
 	_add_track_button.pressed.connect(_on_add_track_pressed)
@@ -348,6 +348,12 @@ func _on_key_pressed() -> void:
 	var time: float = _timeline.snap_to_frame(_canvas.playhead)
 	var created: Array[MotionKey] = []
 	var owners: Array[MotionTrack] = []
+	# Re-keying an existing time records the current pose onto that key. Without
+	# this there is no way anywhere in the UI to change a key's value, and the
+	# button silently does nothing on the second press.
+	var updated: Array[MotionKey] = []
+	var old_values: Array = []
+	var new_values: Array = []
 	for track in _timeline.get_valid_tracks():
 		if not track.enabled or track.property.is_empty():
 			continue
@@ -357,7 +363,14 @@ func _on_key_pressed() -> void:
 		var value: Variant = node.get_indexed(NodePath(track.property))
 		if value == null:
 			continue
-		if track.find_key_at(time) != null:
+		var existing := track.find_key_at(time)
+		if existing != null:
+			# Skip untouched tracks so re-keying never stacks no-op undo steps.
+			if typeof(existing.value) == typeof(value) and existing.value == value:
+				continue
+			updated.append(existing)
+			old_values.append(existing.value)
+			new_values.append(value)
 			continue
 		var key := MotionKey.new()
 		key.time = time
@@ -365,12 +378,15 @@ func _on_key_pressed() -> void:
 		created.append(key)
 		owners.append(track)
 
-	if created.is_empty():
+	if created.is_empty() and updated.is_empty():
 		return
-	undo_redo.create_action("Godotion: Insert Keys")
+	undo_redo.create_action("Godotion: Insert Keys" if updated.is_empty() else "Godotion: Key Pose")
 	for i in range(created.size()):
 		undo_redo.add_do_method(owners[i], "add_key", created[i])
 		undo_redo.add_undo_method(owners[i], "remove_key", created[i])
+	for i in range(updated.size()):
+		undo_redo.add_do_property(updated[i], "value", new_values[i])
+		undo_redo.add_undo_property(updated[i], "value", old_values[i])
 	undo_redo.commit_action()
 	_canvas.queue_redraw()
 
@@ -401,8 +417,10 @@ func _on_key_double_clicked(_track: MotionTrack, key: MotionKey) -> void:
 func _on_save_pressed() -> void:
 	if _timeline == null:
 		return
-	if _timeline.resource_path.is_empty():
-		# Built-in resource: it lives inside the scene, so mark the scene dirty.
+	# A built-in sub-resource is not path-less: it carries the owning scene's path
+	# with a "::id" suffix, which ResourceSaver cannot write to. It has to be
+	# saved by saving the scene instead.
+	if _timeline.resource_path.is_empty() or _timeline.resource_path.contains("::"):
 		EditorInterface.mark_scene_as_unsaved()
 		return
 	var err := ResourceSaver.save(_timeline, _timeline.resource_path)
