@@ -44,6 +44,8 @@ var _time: float = 0.0
 var _playing: bool = false
 var _node_cache: Dictionary = {}
 var _warned_paths: Dictionary = {}
+## Tracks already checked for a layout conflict, so the warning fires once.
+var _checked_tracks: Dictionary = {}
 
 
 func _ready() -> void:
@@ -149,7 +151,40 @@ func _apply_value(node: Node, track: MotionTrack, value: Variant) -> void:
 			_warned_paths[track.property] = true
 			push_warning("Godotion: node '%s' has no property '%s'." % [node.name, track.property])
 			return
+	if not _checked_tracks.has(track):
+		_checked_tracks[track] = true
+		var conflict := describe_layout_conflict(node, track.property)
+		if not conflict.is_empty():
+			push_warning("Godotion: %s" % conflict)
 	node.set_indexed(path, value)
+
+
+## Properties a [Container] overwrites on its children every layout pass.
+const CONTAINER_MANAGED := ["position", "size", "offset_left", "offset_top",
+	"offset_right", "offset_bottom", "global_position"]
+
+
+## Explains why a track will visibly do nothing, or returns an empty string when
+## there is no conflict.
+##
+## The case that matters: a [Control] parented to a [Container] has its position
+## and size rewritten by the parent on every sort. Writing them from a track is
+## not an error — the value lands and is then immediately overwritten — so it
+## looks exactly like "the keyframes do nothing" with no message anywhere.
+static func describe_layout_conflict(node: Node, property: String) -> String:
+	var control := node as Control
+	if control == null:
+		return ""
+	var base := property.get_slice(":", 0)
+	if not CONTAINER_MANAGED.has(base):
+		return ""
+	var parent := control.get_parent() as Container
+	if parent == null:
+		return ""
+	return ("'%s' is a Control inside %s '%s', which overwrites '%s' every layout pass. "
+		+ "The track is being applied but the container immediately undoes it. "
+		+ "Animate a wrapper node, or use scale/rotation/modulate instead.") % [
+			control.name, parent.get_class(), parent.name, base]
 
 
 func _resolve_root() -> Node:
@@ -182,6 +217,7 @@ func _resolve_node(root: Node, path: NodePath) -> Node:
 func invalidate_cache() -> void:
 	_node_cache.clear()
 	_warned_paths.clear()
+	_checked_tracks.clear()
 
 
 func _get_configuration_warnings() -> PackedStringArray:
