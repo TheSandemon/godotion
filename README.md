@@ -6,11 +6,11 @@ Scene nodes become tracks. Each track drives one property of one node, keyed on
 a drawn timeline that sits in the editor's bottom panel and borrows the editor's
 own icons and theme so it reads as part of Godot rather than bolted onto it.
 
-> **Status: v1.1.0.** Verified on **Godot 4.7-stable**: clean import, plugin
-> loads, **302 headless assertions** over the runtime core, and **45 assertions
+> **Status: v1.2.0.** Verified on **Godot 4.7-stable**: clean import, plugin
+> loads, **333 headless assertions** over the runtime core, and **58 assertions
 > driven against a live editor** covering keying, re-keying, auto-key arming,
-> the clipboard, track reordering, locking, markers, the loop region and the
-> curve editor. Both suites run in CI on every push.
+> the clipboard, track reordering, locking, markers, the loop region, the curve
+> editor and trigger tracks. Both suites run in CI on every push.
 
 ## Why not AnimationPlayer?
 
@@ -32,6 +32,10 @@ demo scene under `demo/` is a staggered three-card entrance: fade, scale with a
 per-track `time_offset` rather than three sets of shifted keys. Its timeline is
 a plain `.tres` at `demo/demo_timeline.tres`, so it doubles as a worked example
 of the saved format. Run `tests/build_demo.gd` to regenerate both files.
+
+There is a second, much larger demo under `demo/peregrine/` — a full 1920x1080
+motion graphic ported from a Remotion composition, with 32 tracks and 9 sound
+cues on one timeline. See [`demo/peregrine/README.md`](demo/peregrine/README.md).
 
 ## Usage
 
@@ -185,8 +189,47 @@ live from the editor theme — sits next to it.
 | Color | orange | `modulate`, `*color*` |
 | Opacity | yellow | `modulate:a`, `*alpha`, `*opacity` |
 | Custom | grey | everything else |
+| Trigger | pink | any track in `TRIGGER` mode |
 
 Override the inference per track by setting `kind_override` on the `MotionTrack`.
+`Trigger` is the exception — it follows the track's `mode`, not its name.
+
+### Trigger tracks
+
+A property track answers "what value now?". Some things have no value — a sound
+cue, a particle burst, a screen shake. They happen *once*, when the playhead
+crosses them.
+
+Set a track's **Track type** to **Trigger** in the Add Track dialog. `Property`
+then names a **method** rather than a property, and the picker lists the node's
+callable methods instead (`play` first, since a sound cue is what this is
+overwhelmingly for). Each key is a cue: as the playhead crosses it, the method
+is called and `MotionPlayer.trigger_fired` is emitted.
+
+```gdscript
+var track := timeline.get_or_create_track(^"Audio/Whoosh", "play")
+track.mode = MotionTrack.Mode.TRIGGER
+track.set_key(2.6, 0.0)     # AudioStreamPlayer.play(from_position)
+```
+
+The key's value is passed as the method's first argument where it has one, and
+dropped where it does not — calling a zero-argument method with an argument is a
+hard error in GDScript, so the arity is probed once per track rather than
+discovered by crashing.
+
+Cues fire **once**, on the crossing:
+
+- Holding still does not re-fire the cue under the playhead.
+- **Seeking does not fire anything.** A jump is not a traversal; replaying every
+  cue you scrubbed past is what makes a timeline with sound on it unusable.
+- Under `LOOP`, wrapping flushes the rest of the cycle and then opens the next.
+  `PING_PONG` reverses rather than wraps, so backwards movement there is silent.
+- `MotionPlayer.fire_triggers_in_editor` is **off** by default. Turn it on to
+  audition cue placement; leave it off to author against a quiet timeline.
+
+Because the Key button acts on the selection and a selection is made of keys, an
+empty trigger track cannot be reached that way. Right-click the row and choose
+**Add Cue at Playhead** for the first one.
 
 ## Runtime API
 
@@ -294,13 +337,13 @@ godot --headless --editor --path . -- --godotion-probe
 
 That covers keying, re-keying, auto-key arming (including that scrubbing does
 *not* corrupt a selected key), the clipboard, reordering under an active filter,
-lock and solo, markers, the loop region and curve-handle and value dragging.
-The probe is inert without the flag, so having it enabled costs a normal editor
-session nothing.
+lock and solo, markers, the loop region, curve-handle and value dragging, and
+trigger tracks. The probe is inert without the flag, so having it enabled costs
+a normal editor session nothing.
 
 Both suites exit non-zero on failure and run on every push — see
-`.github/workflows/tests.yml`. `tests/diagnose.gd` runs there too, against the
-demo, so a demo that has quietly stopped animating fails the build:
+`.github/workflows/tests.yml`. `tests/diagnose.gd` runs there too, against both
+demos, so a demo that has quietly stopped animating fails the build:
 
 ```bash
 godot --headless --path . --script res://tests/diagnose.gd -- res://your_scene.tscn

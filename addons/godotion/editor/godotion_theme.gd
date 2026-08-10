@@ -19,6 +19,7 @@ const ACCENTS := {
 	MotionTrack.Kind.COLOR: Color("ff8f5f"),
 	MotionTrack.Kind.OPACITY: Color("ffd166"),
 	MotionTrack.Kind.CUSTOM: Color("9aa4b2"),
+	MotionTrack.Kind.TRIGGER: Color("ff5f8f"),
 }
 
 const KIND_NAMES := {
@@ -28,6 +29,7 @@ const KIND_NAMES := {
 	MotionTrack.Kind.COLOR: "Color",
 	MotionTrack.Kind.OPACITY: "Opacity",
 	MotionTrack.Kind.CUSTOM: "Custom",
+	MotionTrack.Kind.TRIGGER: "Trigger",
 }
 
 

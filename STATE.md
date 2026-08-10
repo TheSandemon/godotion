@@ -27,6 +27,14 @@ Canonical handoff file. Append a dated entry when concluding a work session.
   time and must not pre-subtract it; key times are track-local.
 - Which tracks are live is `MotionTimeline.get_active_tracks()` (solo beats
   enable). Preview and runtime must both go through it or they will disagree.
+- A `TRIGGER` track is evaluated by *crossing*, never by sampling.
+  `MotionTrack.sample()` returns `null` for one on purpose, so any new caller is
+  correct by default. Firing lives in `collect_triggers()` on the track — a
+  half-open `(from, to]` window — not in the player, so it stays testable
+  headlessly.
+- `demo/peregrine/` has no `Container` nodes anywhere, on purpose. Containers
+  overwrite `position` every layout pass and would silently kill the tracks that
+  drive it. Do not "tidy" the absolute positioning into a VBox.
 
 ## Environment
 
@@ -257,6 +265,72 @@ headless suite.
 **Still deliberately not done:** restoring pre-preview poses on Stop. Unchanged
 reasoning — it conflicts with always-on auto-key. It is now at least documented
 in the README instead of being a surprise.
+
+## 2026-08-09 — v1.2.0, trigger tracks and the peregrine demo
+
+Ported the Remotion `species-stat-card` composition (in the Nola On The Wing
+channel workspace, `motion/src/compositions/species-stat-card/`) into
+`demo/peregrine/` as a fully timeline-driven scene. Details in `CHANGELOG.md`.
+
+**Why it needed a new track kind.** Everything in the composition mapped onto
+property tracks except the nine sound cues. Keying `AudioStreamPlayer.playing`
+does not work — setting it true while already playing restarts the stream every
+frame. So `MotionTrack.mode` gained `TRIGGER`, evaluated by edge detection in
+`MotionPlayer` rather than by `sample()`.
+
+The seam that matters is `MotionTrack.collect_triggers(from, to)`: it returns
+keys in the **half-open** interval, applies `time_offset` the same way `sample()`
+does, and returns empty when `to <= from`. Putting it on the track rather than in
+the player is what makes it reachable from the headless suite — the player-side
+logic is then just window bookkeeping.
+
+**A prior Godot port of this graphic exists** at
+`Nola On The Wing - Media Channel/godotion/bird-stat-card/`. It is visually
+faithful but has no Godotion in it at all: a 209-line `_evaluate_frame(t)`
+recomputes every ease from hard-coded durations. It is superseded by this demo,
+not shared with it. Two things it gets wrong are worth not repeating:
+
+1. It animates `StatRow.position:y` on a `VBoxContainer` inside a
+   `VBoxContainer`. That is the documented container-conflict no-op — the
+   stat slide-up almost certainly does nothing there today.
+2. It uses `_ease_out_back` on the stat rows. **Every spring in the Remotion
+   source is overdamped** — damping ratios `c/(2*sqrt(k*m))` are 1.40, 1.68,
+   1.82 and 1.47 — so none of them overshoot. `Expo Out` is the right family.
+   "Spring" suggesting bounce is a trap; compute the ratio.
+
+**The peregrine scene contains no `Container` nodes at all.** Deliberate, and
+the thing most likely to be "helpfully" undone by a later session. Absolute
+positioning inside plain `Control`s is what keeps all 32 tracks reachable.
+
+**Traps hit:**
+
+- `is_inside_tree()` is **false** inside a `SceneTree` script's `_initialize()`,
+  even after `get_root().add_child()`. A guard on it in the demo's `_apply()`
+  meant the generator's own apply pass silently did nothing and every
+  `AudioStreamPlayer` shipped with no stream. `_ready` never runs to correct it
+  either. Guard on the individual `get_node_or_null` results instead.
+  Found only because `diagnose.gd` gained the "no stream assigned" check in the
+  same session — nothing else in the pipeline would ever have mentioned it.
+- The `preload`-without-`class_name` inference trap, **fourth** occurrence, this
+  time in `test_core.gd` (`load()`ing `add_track_dialog.gd` into a `var`). Same
+  fix as always: `const X := preload(...)` at file scope.
+- Calling `reset_size()` on a full-width right-aligned `Label` collapses the
+  width the alignment depends on, so all three footer strings stacked at x=0.
+
+**Verification.** 333 core assertions, 58 editor-probe assertions, `--import`
+clean, and `diagnose.gd` reporting zero problems against *both* demos — the
+peregrine one is now a CI step, since 32 tracks over 9 nodes is where a layout
+conflict would surface first. Both suites were confirmed able to fail by
+deliberately breaking the half-open interval (4 failures) and the duplicate-cue
+guard (3 failures).
+
+**Not done, by decision:** export. The user wants several export options but
+explicitly not in this pass. Nothing in the design blocks it — the generator
+emits a plain scene and a `MotionPlayer`, so `--write-movie` plus an ffmpeg mux
+driven off the trigger cue times drops in later.
+`tests/capture_peregrine.gd` already grabs stills and cannot run `--headless`
+(the dummy rasteriser produces no image); an exporter will have the same
+constraint.
 
 ### Next session should
 

@@ -11,7 +11,7 @@ extends ConfirmationDialog
 ## Emits [signal tracks_requested] with the chosen nodes and property; creating
 ## the tracks (undoably) is the panel's job.
 
-signal tracks_requested(nodes: Array, property: String)
+signal tracks_requested(nodes: Array, property: String, mode: int)
 
 const GodotionTheme := preload("res://addons/godotion/editor/godotion_theme.gd")
 
@@ -41,6 +41,7 @@ var _node_tree: Tree
 var _property_picker: OptionButton
 var _filter_edit: LineEdit
 var _target_label: Label
+var _mode_picker: OptionButton
 var _root: Node = null
 var _skip_node: Node = null
 
@@ -64,6 +65,19 @@ func _init() -> void:
 	_node_tree.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_node_tree.multi_selected.connect(_on_multi_selected)
 	box.add_child(_node_tree)
+
+	var mode_row := HBoxContainer.new()
+	var mode_label := Label.new()
+	mode_label.text = "Track type"
+	mode_label.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
+	mode_row.add_child(mode_label)
+	_mode_picker = OptionButton.new()
+	_mode_picker.add_item("Property — write a value every frame", MotionTrack.Mode.PROPERTY)
+	_mode_picker.add_item("Trigger — call a method on each key", MotionTrack.Mode.TRIGGER)
+	_mode_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mode_picker.item_selected.connect(func(_i: int) -> void: _refresh_properties())
+	mode_row.add_child(_mode_picker)
+	box.add_child(mode_row)
 
 	var row := HBoxContainer.new()
 	var label := Label.new()
@@ -172,8 +186,11 @@ func _refresh_properties() -> void:
 		get_ok_button().disabled = true
 		return
 
+	var trigger := selected_mode() == MotionTrack.Mode.TRIGGER
 	var needle := _filter_edit.text.to_lower()
-	for prop in collect_animatable_properties(nodes[0]):
+	var candidates := collect_triggerable_methods(nodes[0]) if trigger \
+		else collect_animatable_properties(nodes[0])
+	for prop in candidates:
 		if not needle.is_empty() and not prop.to_lower().contains(needle):
 			continue
 		_property_picker.add_item(prop)
@@ -183,7 +200,8 @@ func _refresh_properties() -> void:
 	var has_properties := _property_picker.item_count > 0
 	get_ok_button().disabled = not has_properties
 	if not has_properties:
-		_target_label.text = "'%s' exposes no matching properties." % nodes[0].name
+		_target_label.text = "'%s' exposes no matching %s." % [
+			nodes[0].name, "methods" if trigger else "properties"]
 		return
 
 	var names := PackedStringArray()
@@ -251,10 +269,60 @@ static func collect_animatable_properties(node: Node) -> PackedStringArray:
 
 
 
+## Methods a trigger track can usefully call: no required arguments, and not the
+## accessor noise that dominates any Godot object's method list.
+##
+## The arity rule is the important one — [MotionPlayer] passes the key's value
+## when the method has a slot for it, so anything needing two or more arguments
+## can never be called correctly and is not worth offering.
+static func collect_triggerable_methods(node: Node) -> PackedStringArray:
+	var preferred := PackedStringArray()
+	var rest := PackedStringArray()
+	for entry in node.get_method_list():
+		var name: String = entry["name"]
+		if name.begins_with("_"):
+			continue
+		if name.begins_with("set_") or name.begins_with("get_") or name.begins_with("is_") \
+				or name.begins_with("has_") or name.begins_with("add_") \
+				or name.begins_with("remove_") or name.begins_with("find_"):
+			continue
+		var args: Array = entry["args"]
+		var defaults: Array = entry["default_args"]
+		if args.size() - defaults.size() > 0:
+			continue
+		if args.size() > 1:
+			continue
+		var bucket := preferred if PREFERRED_METHODS.has(name) else rest
+		bucket.append(name)
+
+	var out := PackedStringArray()
+	for wanted in PREFERRED_METHODS:
+		if preferred.has(wanted):
+			out.append(wanted)
+	out.append_array(rest)
+	return out
+
+
+## Cue-shaped methods, offered first. `play` heads the list because a sound or
+## a particle burst is what a trigger track is overwhelmingly for, and the
+## dropdown's default selection is whatever lands at index 0.
+const PREFERRED_METHODS := [
+	"play", "stop", "restart", "emit", "show", "hide", "queue_free",
+	"grab_focus", "advance",
+]
+
+
+func selected_mode() -> int:
+	if _mode_picker == null or _mode_picker.selected < 0:
+		return MotionTrack.Mode.PROPERTY
+	return _mode_picker.get_item_id(_mode_picker.selected)
+
+
 func _on_confirmed() -> void:
 	if _property_picker.selected < 0:
 		return
 	var nodes := selected_nodes()
 	if nodes.is_empty():
 		return
-	tracks_requested.emit(nodes, _property_picker.get_item_text(_property_picker.selected))
+	tracks_requested.emit(
+		nodes, _property_picker.get_item_text(_property_picker.selected), selected_mode())

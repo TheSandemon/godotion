@@ -12,6 +12,10 @@ export_presets.cfg
 Godot_v*.exe
 Godot_v*/
 
+# Demo stills from tests/capture_peregrine.gd — working output, regenerable,
+# and about 2.5 MB per frame.
+/demo/peregrine/out/
+
 # OS / editor cruft
 .DS_Store
 Thumbs.db

@@ -15,6 +15,10 @@ signal finished()
 signal looped()
 ## Emitted whenever the playhead moves, including editor scrubbing.
 signal time_changed(time: float)
+## Emitted as the playhead crosses a key on a [constant MotionTrack.Mode.TRIGGER]
+## track, after the track's method has been called. Lets a scene react to a cue
+## without the cue having to be a method call on the animated node itself.
+signal trigger_fired(track: MotionTrack, key: MotionKey)
 
 @export var timeline: MotionTimeline:
 	set(v):
@@ -23,6 +27,7 @@ signal time_changed(time: float)
 		timeline = v
 		invalidate_cache()
 		_time = 0.0
+		_fired_through = -1.0
 		update_configuration_warnings()
 
 ## Nodes in the timeline are resolved relative to this node. Defaults to the
@@ -40,10 +45,25 @@ signal time_changed(time: float)
 ## Apply values while stopped too. Useful for scrub-driven scenes.
 @export var apply_when_stopped: bool = true
 
+## Whether trigger tracks fire while the editor is scrubbing.
+##
+## Off by default, and deliberately so: a dope sheet full of sound cues turns
+## every drag of the playhead into a burst of overlapping one-shots. Turn it on
+## to audition cue placement, off to author against it.
+@export var fire_triggers_in_editor: bool = false
+
 var _time: float = 0.0
 var _playing: bool = false
+## Timeline position the trigger tracks have already been evaluated up to.
+## Negative so that a key at exactly 0.0 is still inside the first half-open
+## window and fires on the opening frame.
+var _fired_through: float = -1.0
 var _node_cache: Dictionary = {}
 var _warned_paths: Dictionary = {}
+## Argument count of each trigger track's method, probed once per track. Firing
+## a no-arg method with an argument is a hard error in GDScript, so the arity
+## has to be known before the first call rather than discovered by crashing.
+var _trigger_arity: Dictionary = {}
 ## Properties already probed for existence, successes included, so a healthy
 ## track costs no extra lookup after the first frame.
 var _probed_paths: Dictionary = {}
@@ -103,6 +123,10 @@ func play(from: float = -1.0) -> void:
 	# which would otherwise register as a completed cycle on the first frame.
 	var range_ := timeline.get_play_range()
 	_time = clampf(from if from >= 0.0 else _time, range_.x, range_.y)
+	# Arm the trigger window just behind the start, so a cue sitting exactly on
+	# the first frame fires — without reaching back over cues that starting
+	# mid-timeline deliberately skipped.
+	_fired_through = _time - WRAP_EPSILON
 	_playing = true
 	set_process(true)
 	started.emit()
@@ -120,6 +144,9 @@ func stop(reset: bool = true) -> void:
 	set_process(false)
 	if reset:
 		_time = timeline.get_play_range().x if timeline != null else 0.0
+		# Close the trigger window on the new position first. Rewinding is not a
+		# performance, so a cue parked at the start must not sound on Stop.
+		_fired_through = _time
 		if apply_when_stopped:
 			apply_at(_time)
 
@@ -131,6 +158,10 @@ func seek(time: float, apply: bool = true) -> void:
 		return
 	var range_ := timeline.get_play_range()
 	_time = clampf(time, range_.x, range_.y)
+	# A seek is a jump, not a traversal: it must not fire every cue it flew over.
+	# Closing the window on the destination before applying makes the jump silent
+	# in both directions, while leaving playback from here onward correct.
+	_fired_through = _time
 	if apply and (apply_when_stopped or _playing):
 		apply_at(_time)
 	time_changed.emit(_time)
@@ -154,6 +185,81 @@ func apply_at(time: float) -> void:
 		if node == null:
 			continue
 		_apply_value(node, track, value)
+	# After the writes, so a cue that inspects the scene sees the pose it belongs
+	# to rather than the previous frame's.
+	_advance_triggers(root, local_time)
+
+
+## Distance behind the playhead that the trigger window opens at, so a key
+## landing exactly on a start boundary is still inside a half-open interval.
+const WRAP_EPSILON := 0.000001
+
+
+## Fires every trigger key between [member _fired_through] and [param local_time],
+## then closes the window on the new position.
+func _advance_triggers(root: Node, local_time: float) -> void:
+	if Engine.is_editor_hint() and not fire_triggers_in_editor:
+		_fired_through = local_time
+		return
+	if local_time > _fired_through:
+		_fire_window(root, _fired_through, local_time)
+		_fired_through = local_time
+		return
+	if local_time < _fired_through:
+		# Going backwards. Under LOOP that is a wrap mid-playback, and the cues
+		# between the old position and the end still belong to the cycle that
+		# just ended — so finish it, then open the next one at the range start.
+		#
+		# PING_PONG is excluded on purpose: it reverses rather than wraps, so the
+		# same movement is a genuine backwards traversal with no cycle to flush.
+		# Anything else backwards is a scrub, which stays silent.
+		if _playing and timeline.loop_mode == MotionTimeline.LoopMode.LOOP:
+			var range_ := timeline.get_play_range()
+			_fire_window(root, _fired_through, range_.y)
+			_fire_window(root, range_.x - WRAP_EPSILON, local_time)
+		_fired_through = local_time
+
+
+func _fire_window(root: Node, from: float, to: float) -> void:
+	for track in timeline.get_active_tracks():
+		if not track.is_trigger():
+			continue
+		var keys := track.collect_triggers(from, to)
+		if keys.is_empty():
+			continue
+		var node := _resolve_node(root, track.node_path)
+		if node == null:
+			continue
+		for key in keys:
+			_fire(node, track, key)
+
+
+func _fire(node: Node, track: MotionTrack, key: MotionKey) -> void:
+	if not _trigger_arity.has(track):
+		if not node.has_method(track.property):
+			_trigger_arity[track] = -1
+			push_warning("Godotion: node '%s' has no method '%s' to trigger." % [
+				node.name, track.property])
+		else:
+			_trigger_arity[track] = _method_arity(node, track.property)
+	var arity: int = _trigger_arity[track]
+	if arity < 0:
+		return
+	# The key's value is an argument only where the method has somewhere to put
+	# it — `AudioStreamPlayer.play(from_position)` takes one, `queue_free` takes
+	# none, and passing one anyway is a hard error rather than a warning.
+	if arity >= 1:
+		node.call(track.property, key.value)
+	else:
+		node.call(track.property)
+	trigger_fired.emit(track, key)
+
+
+static func _method_arity(node: Node, method: String) -> int:
+	for entry in node.get_method_list():
+		if entry.name == method:
+			return (entry.args as Array).size()
+	return 0
 
 
 func _apply_value(node: Node, track: MotionTrack, value: Variant) -> void:
@@ -239,6 +345,7 @@ func invalidate_cache() -> void:
 	_warned_paths.clear()
 	_probed_paths.clear()
 	_checked_tracks.clear()
+	_trigger_arity.clear()
 
 
 func _get_configuration_warnings() -> PackedStringArray:

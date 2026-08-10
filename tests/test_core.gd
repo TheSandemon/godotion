@@ -8,6 +8,11 @@ extends SceneTree
 ## Exits non-zero on the first failing assertion count, so it is CI-usable.
 ## Only `core/` is covered — the editor UI needs a real editor to drive.
 
+## Preloaded as a const rather than `load()`ed into a var: the dialog has no
+## `class_name`, and GDScript cannot infer `:=` through an untyped dynamic
+## member. This is the same trap STATE.md records against both canvases.
+const AddTrackDialog := preload("res://addons/godotion/editor/add_track_dialog.gd")
+
 var _passed := 0
 var _failed := 0
 
@@ -39,6 +44,9 @@ func _initialize() -> void:
 	_test_property_path_cache()
 	_test_player_loops_every_cycle()
 	_test_player_respects_play_range()
+	_test_trigger_windows()
+	_test_trigger_firing()
+	_test_trigger_method_picker()
 
 	print("")
 	print("%d passed, %d failed" % [_passed, _failed])
@@ -905,3 +913,151 @@ func _test_player_respects_play_range() -> void:
 	_close(player.get_time(), 10.0, "no region means seek still clamps to duration")
 
 	root.queue_free()
+
+
+## Counts calls, so a trigger track has something to fire at that is not an
+## AudioStreamPlayer — the point is the firing rule, not the audio.
+class TriggerSpy extends Node:
+	var hits: Array = []
+
+	func cue() -> void:
+		hits.append(null)
+
+	func cue_with(value: Variant) -> void:
+		hits.append(value)
+
+
+## The half-open window is the whole mechanism: a closed interval re-fires the
+## key under the playhead every frame the playhead does not move, and an open
+## one drops keys landing exactly on a frame boundary — which, with snapping on,
+## is where keys land essentially always.
+func _test_trigger_windows() -> void:
+	var track := MotionTrack.new()
+	track.mode = MotionTrack.Mode.TRIGGER
+	track.property = "cue"
+	track.set_key(0.0, null)
+	track.set_key(1.0, null)
+	track.set_key(2.0, null)
+
+	_check(track.collect_triggers(-0.001, 0.0).size() == 1, "a key at zero is inside the opening window")
+	_check(track.collect_triggers(0.0, 0.0).is_empty(), "a still playhead fires nothing")
+	_check(track.collect_triggers(0.0, 1.0).size() == 1, "the upper bound is inclusive")
+	_check(track.collect_triggers(1.0, 2.0).size() == 1, "the lower bound is exclusive")
+	_check(track.collect_triggers(0.5, 2.5).size() == 2, "a wide window collects every key inside it")
+	_check(track.collect_triggers(2.0, 0.5).is_empty(), "a backwards window collects nothing")
+
+	# time_offset has to be applied here exactly as sample() applies it, or a
+	# staggered trigger track fires on a different beat than it is drawn at.
+	track.time_offset = 0.5
+	_check(track.collect_triggers(0.4, 0.6).size() == 1, "time_offset shifts the firing beat")
+	_check(track.collect_triggers(-0.1, 0.1).is_empty(), "and shifts it away from the unoffset time")
+
+	# Kind and curve behaviour follow the mode, not the property name.
+	_check(track.get_kind() == MotionTrack.Kind.TRIGGER, "a trigger track reports Kind.TRIGGER")
+	_check(not track.is_curve_editable(), "a trigger track is not curve-editable")
+	_check(track.sample(1.0) == null, "sampling a trigger track yields no value")
+	_check(track.duplicate_track().mode == MotionTrack.Mode.TRIGGER, "duplicate_track carries the mode")
+
+
+func _test_trigger_firing() -> void:
+	var root := Node2D.new()
+	get_root().add_child(root)
+	var spy := TriggerSpy.new()
+	spy.name = "Spy"
+	root.add_child(spy)
+
+	var player := MotionPlayer.new()
+	root.add_child(player)
+	player.root_node = player.get_path_to(root)
+
+	var timeline := MotionTimeline.new()
+	timeline.duration = 4.0
+	var track := timeline.get_or_create_track(root.get_path_to(spy), "cue")
+	track.mode = MotionTrack.Mode.TRIGGER
+	track.set_key(1.0, null)
+	track.set_key(2.0, null)
+	player.timeline = timeline
+
+	var fired: Array = []
+	player.trigger_fired.connect(func(_t: MotionTrack, k: MotionKey) -> void: fired.append(k.time))
+
+	player.apply_at(0.5)
+	_check(spy.hits.is_empty(), "nothing fires before the first cue")
+	player.apply_at(1.0)
+	_check(spy.hits.size() == 1, "crossing a cue fires it")
+	_check(fired.size() == 1, "and emits trigger_fired")
+	player.apply_at(1.0)
+	_check(spy.hits.size() == 1, "holding on a cue does not re-fire it")
+	player.apply_at(1.5)
+	_check(spy.hits.size() == 1, "advancing past a fired cue does not re-fire it")
+	player.apply_at(3.0)
+	_check(spy.hits.size() == 2, "a later cue fires when crossed")
+
+	# A seek is a jump, not a traversal. Replaying every cue it flew over is the
+	# behaviour that makes a scrubbable timeline unusable with sound on it.
+	spy.hits.clear()
+	player.seek(0.0)
+	player.seek(4.0)
+	_check(spy.hits.is_empty(), "seeking across cues fires none of them")
+
+	# ...but playback from the new position still works, which is the thing a
+	# naive "never fire after a seek" guard would break.
+	player.apply_at(0.0)
+	spy.hits.clear()
+	player.play(0.5)
+	player.apply_at(1.0)
+	_check(spy.hits.size() == 1, "playback after a seek still fires")
+
+	# Starting exactly on a cue must sound it, and starting past one must not.
+	spy.hits.clear()
+	player.play(1.0)
+	player.apply_at(1.0)
+	_check(spy.hits.size() == 1, "playing from exactly a cue fires it once")
+	spy.hits.clear()
+	player.play(1.5)
+	player.apply_at(1.6)
+	_check(spy.hits.is_empty(), "playing from past a cue skips it")
+
+	# Stop rewinds, and a cue parked at the start must not sound on the rewind.
+	track.set_key(0.0, null)
+	spy.hits.clear()
+	player.stop()
+	_check(spy.hits.is_empty(), "stop rewinds without firing the cue at zero")
+
+	# The mute/solo rules come free from get_active_tracks, but only if triggers
+	# actually route through it.
+	spy.hits.clear()
+	track.enabled = false
+	player.play(0.0)
+	player.apply_at(1.5)
+	_check(spy.hits.is_empty(), "a disabled trigger track fires nothing")
+	track.enabled = true
+
+	# Arity: the key's value is passed only where the method has room for it.
+	# Calling a zero-argument method with one is a hard error, not a warning.
+	var arg_track := timeline.get_or_create_track(root.get_path_to(spy), "cue_with")
+	arg_track.mode = MotionTrack.Mode.TRIGGER
+	arg_track.set_key(1.0, "payload")
+	spy.hits.clear()
+	player.play(0.0)
+	player.apply_at(1.0)
+	_check(spy.hits.has("payload"), "a one-argument method receives the key value")
+
+	root.queue_free()
+
+
+## The picker has to offer methods rather than properties in trigger mode, and
+## a list dominated by `set_*`/`get_*` noise is not a picker anyone can use.
+func _test_trigger_method_picker() -> void:
+	var speaker := AudioStreamPlayer.new()
+	var methods := AddTrackDialog.collect_triggerable_methods(speaker)
+
+	_check(methods.size() > 0, "an AudioStreamPlayer offers triggerable methods")
+	_check(methods[0] == "play", "'play' is the default offer for a sound cue")
+	_check(methods.has("stop"), "'stop' is offered")
+	for name in methods:
+		_check(not name.begins_with("set_"), "no setters in the trigger list (%s)" % name)
+		break
+	_check(not methods.has("set_stream"), "setters are filtered out")
+	_check(not methods.has("seek"), "methods needing a required argument are filtered out")
+	speaker.free()

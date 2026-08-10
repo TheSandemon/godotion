@@ -93,6 +93,7 @@ func _run() -> bool:
 	_probe_reordering()
 	_probe_markers_and_region()
 	_probe_curve_view()
+	_probe_trigger_tracks()
 	_probe_undo()
 
 	print("")
@@ -142,8 +143,9 @@ func _card(index: int) -> Control:
 
 
 ## Adds a track through the same entry point the Add Track dialog uses.
-func _add_track(node: Node, property: String) -> MotionTrack:
-	_panel._on_tracks_requested([node], property)
+func _add_track(node: Node, property: String,
+		mode: int = MotionTrack.Mode.PROPERTY) -> MotionTrack:
+	_panel._on_tracks_requested([node], property, mode)
 	return _timeline().find_track(_root.get_path_to(node), property)
 
 
@@ -408,6 +410,74 @@ func _probe_curve_view() -> void:
 	_check(curve.track_range(track).y > curve.track_range(track).x, "a normalised track has a span")
 	curve.normalize = false
 	_panel._curve_button.button_pressed = false
+
+
+## Trigger tracks through the editor, not the core. The firing rule is covered
+## headlessly in `test_core.gd`; what only a real editor can show is that the
+## panel's shared paths — Key, auto-key, the value readout — do not try to read
+## a pose off a track that names a method.
+func _probe_trigger_tracks() -> void:
+	_panel._curve_button.button_pressed = false
+
+	var speaker := AudioStreamPlayer.new()
+	speaker.name = "ProbeSpeaker"
+	_root.add_child(speaker)
+	speaker.owner = _root
+
+	var track := _add_track(speaker, "play", MotionTrack.Mode.TRIGGER)
+	_check(track != null, "a trigger track can be created through the dialog path")
+	if track == null:
+		speaker.free()
+		return
+	_check(track.is_trigger(), "and comes back in TRIGGER mode")
+	_check(track.get_kind() == MotionTrack.Kind.TRIGGER, "so it takes the trigger accent")
+
+	# Key with nothing selected must not scatter a cue onto every trigger track
+	# in the timeline just because they are all enabled.
+	_panel._view.clear()
+	_set_playhead(1.0)
+	_panel._on_key_pressed()
+	_check(track.get_valid_keys().is_empty(), "Key skips an unselected trigger row")
+
+	# The first cue has to come from somewhere other than Key, which acts on a
+	# selection made of keys this track does not yet have.
+	_check(_panel._add_cue(track), "Add Cue reaches an empty trigger track")
+	_check(track.get_valid_keys().size() == 1, "and creates exactly one cue")
+	if track.get_valid_keys().is_empty():
+		speaker.free()
+		return
+	_close(track.get_valid_keys()[0].time, 1.0, "the cue lands on the playhead")
+	_check(not _panel._add_cue(track), "a second Add Cue on the same beat is refused")
+	_check(track.get_valid_keys().size() == 1, "and adds nothing")
+
+	# The gesture that broke every earlier version of this panel: scrub with a
+	# key selected. Auto-key must not try to read `play` as a property and write
+	# whatever null becomes into the cue.
+	var cue := track.get_valid_keys()[0]
+	_select(track, cue)
+	var before: Variant = cue.value
+	_set_playhead(2.5)
+	_panel._capture_autokey()
+	_set_playhead(1.0)
+	_panel._capture_autokey()
+	_check(cue.value == before, "auto-key leaves a trigger cue alone while scrubbing")
+	_close(track.get_valid_keys()[0].time, 1.0, "and does not move it")
+
+	# With a cue selected the track IS reachable from Key, and pressing it on a
+	# fresh beat adds a second cue rather than overwriting the first.
+	_select(track, cue)
+	_set_playhead(2.0)
+	_panel._on_key_pressed()
+	_check(track.get_valid_keys().size() == 2, "Key adds a cue to a selected trigger row")
+
+	# The dope sheet has to survive drawing it. A trigger track has no span bar
+	# and no interpolation glyph, and `rows()` feeding a null-safe path matters
+	# more here than the pixels.
+	_panel._canvas.queue_redraw()
+	_check(_panel._canvas.rows().has(track), "the trigger track appears as a row")
+
+	_timeline().remove_track(track)
+	speaker.free()
 
 
 func _probe_undo() -> void:

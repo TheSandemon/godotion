@@ -18,7 +18,30 @@ enum Kind {
 	COLOR,
 	OPACITY,
 	CUSTOM,
+	TRIGGER,
 }
+
+## What the track does to its node.
+enum Mode {
+	## Sample the track and write the result into [member property] every frame.
+	PROPERTY,
+	## Call the method named by [member property] once, as the playhead crosses
+	## each key. Nothing is written and nothing is interpolated.
+	TRIGGER,
+}
+
+## Whether this track writes a property or fires a method.
+##
+## A [constant Mode.TRIGGER] track is the only kind whose effect depends on the
+## playhead *moving*: sampling it at a time tells you nothing, so [MotionPlayer]
+## evaluates it by edge detection instead of by [method sample]. See
+## [method collect_triggers].
+@export var mode: Mode = Mode.PROPERTY:
+	set(v):
+		mode = v
+		_kind_cache = -1
+		_path_cache = NodePath()
+		emit_changed()
 
 ## Path to the animated node, relative to [member MotionPlayer.root_node].
 @export var node_path: NodePath = NodePath():
@@ -28,6 +51,10 @@ enum Kind {
 
 ## Property to drive. Sub-properties use Godot's colon syntax, e.g.
 ## [code]position:x[/code] or [code]modulate:a[/code].
+##
+## On a [constant Mode.TRIGGER] track this names a *method* to call instead —
+## [code]play[/code] for an [AudioStreamPlayer], say. The colon syntax does not
+## apply; the method is looked up on the resolved node itself.
 @export var property: String = "":
 	set(v):
 		property = v
@@ -100,9 +127,17 @@ func get_property_path() -> NodePath:
 func get_kind() -> int:
 	if kind_override >= 0:
 		return kind_override
+	# Mode wins over the name: a trigger track called "play" would otherwise
+	# detect as CUSTOM and draw like an ordinary property track.
+	if mode == Mode.TRIGGER:
+		return Kind.TRIGGER
 	if _kind_cache < 0:
 		_kind_cache = _detect_kind(property)
 	return _kind_cache
+
+
+func is_trigger() -> bool:
+	return mode == Mode.TRIGGER
 
 
 static func _detect_kind(prop: String) -> int:
@@ -239,6 +274,10 @@ func get_value_range() -> Vector2:
 
 ## True when this track's value type can be drawn on the curve view.
 func is_curve_editable() -> bool:
+	# A trigger key's value is a call argument, not a position on a curve. Even
+	# an all-float trigger track has no meaningful vertical axis.
+	if mode == Mode.TRIGGER:
+		return false
 	for key in _valid_keys:
 		var t := typeof(key.value)
 		if t != TYPE_FLOAT and t != TYPE_INT:
@@ -252,6 +291,11 @@ func is_curve_editable() -> bool:
 ## [param time] is timeline time; [member time_offset] is applied here so every
 ## caller — player, preview and curve view — staggers identically.
 func sample(time: float) -> Variant:
+	# Triggers have no value at a time, only at a crossing. Returning null keeps
+	# every existing caller — player, preview, curve view — correct by default
+	# rather than by remembering to check the mode.
+	if mode == Mode.TRIGGER:
+		return null
 	time -= time_offset
 	if _valid_keys.is_empty():
 		return null
@@ -277,6 +321,31 @@ func sample(time: float) -> Variant:
 	else:
 		weight = MotionEasing.apply(from_key.interp, t)
 	return interpolate_values(from_key.value, to_key.value, weight)
+
+
+## Keys crossed by moving the playhead from [param from] to [param to], in time
+## order. Both bounds are timeline time; [member time_offset] is applied here,
+## exactly as [method sample] does it, so a staggered trigger track fires on the
+## same beat its keys are drawn at.
+##
+## The interval is half-open — [code](from, to][/code] — which is what makes a
+## cue fire once and only once. A closed interval would re-fire the key sitting
+## exactly on the playhead every frame the playhead did not move; an open one
+## would drop any key landing precisely on a frame boundary, which is where
+## snapped keys land essentially always.
+##
+## Returns empty when [param to] is not greater than [param from], so seeking
+## backwards is silent rather than firing everything in reverse.
+func collect_triggers(from: float, to: float) -> Array[MotionKey]:
+	var out: Array[MotionKey] = []
+	if mode != Mode.TRIGGER or to <= from:
+		return out
+	var local_from := from - time_offset
+	var local_to := to - time_offset
+	for key in _valid_keys:
+		if key.time > local_from and key.time <= local_to:
+			out.append(key)
+	return out
 
 
 ## Binary search for the key index whose segment contains [param time].
@@ -336,6 +405,7 @@ static func interpolate_values(a: Variant, b: Variant, weight: float) -> Variant
 ## track at all, which is staggering an otherwise identical one.
 func duplicate_track() -> MotionTrack:
 	var copy := MotionTrack.new()
+	copy.mode = mode
 	copy.node_path = node_path
 	copy.property = property
 	copy.enabled = enabled

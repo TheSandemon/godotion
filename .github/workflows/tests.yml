@@ -54,3 +54,8 @@ jobs:
       # exits non-zero when any track would visibly do nothing.
       - name: Demo smoke test
         run: godot --headless --path . --script res://tests/diagnose.gd
+
+      # The peregrine demo is where the layout-conflict class of bug would show
+      # up first: 32 tracks across 9 nodes, several of them driving `position`.
+      - name: Peregrine demo smoke test
+        run: godot --headless --path . --script res://tests/diagnose.gd -- res://demo/peregrine/peregrine.tscn

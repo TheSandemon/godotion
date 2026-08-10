@@ -99,13 +99,57 @@ func _report_player(player: MotionPlayer, scene_root: Node) -> void:
 	var active := timeline.get_active_tracks()
 	for track in tracks:
 		_report_track(track, root, active.has(track))
+		_check_reachable(track, timeline)
+
+
+## A key past the end of the play range is never crossed, so the property clamps
+## to whatever came before and a cue simply never fires. Silent in both cases,
+## and invisible in the dope sheet unless you notice the ruler ends first.
+func _check_reachable(track: MotionTrack, timeline: MotionTimeline) -> void:
+	var keys := track.get_valid_keys()
+	if keys.is_empty():
+		return
+	var end := timeline.get_play_range().y
+	var last: float = keys[keys.size() - 1].time + track.time_offset
+	if last > end + 0.0001:
+		var what := "cue" if track.is_trigger() else "key"
+		_flag("Last %s is at %.2fs but the timeline ends at %.2fs, so it is never reached."
+			% [what, last, end])
+
+
+## A trigger track fires a method on each key. What can go wrong is different
+## from a property track: the method may not exist, the cue may sit past the end
+## of the timeline where the playhead never reaches it, or two cues may collide.
+func _report_trigger(track: MotionTrack, node: Node, keys: Array[MotionKey]) -> void:
+	if not node.has_method(track.property):
+		_flag("'%s' has no method '%s' to call. The cue fires nothing." % [
+			node.name, track.property])
+		return
+	if keys.is_empty():
+		_flag("No keys. A trigger track with no keys never fires.")
+		return
+
+	var times := PackedStringArray()
+	for key in keys:
+		times.append("%.2fs" % (key.time + track.time_offset))
+	print("     fires at %s" % "  ".join(times))
+	if not is_zero_approx(track.time_offset):
+		print("     time_offset=%+.2fs" % track.time_offset)
+
+	# An AudioStreamPlayer with no stream is the silent-failure case: the track
+	# is correct, the method exists, it is called on the beat, and nothing is
+	# heard. Nothing else in the pipeline would ever mention it.
+	var speaker := node as AudioStreamPlayer
+	if speaker != null and speaker.stream == null:
+		_flag("'%s' has no stream assigned, so play() makes no sound." % node.name)
 
 
 func _report_track(track: MotionTrack, root: Node, is_active: bool) -> void:
 	var keys := track.get_valid_keys()
 	print("")
-	print("  - '%s' . '%s'   keys=%d%s" % [
-		String(track.node_path), track.property, keys.size(),
+	print("  - '%s' . '%s'%s   keys=%d%s" % [
+		String(track.node_path), track.property,
+		"  [trigger]" if track.is_trigger() else "", keys.size(),
 		"" if is_active else "   [INACTIVE]"])
 
 	var node: Node = root if track.node_path.is_empty() else root.get_node_or_null(track.node_path)
@@ -115,6 +159,15 @@ func _report_track(track: MotionTrack, root: Node, is_active: bool) -> void:
 	if track.property.is_empty():
 		_flag("Track has no property set.")
 		return
+
+	# Triggers are judged by different rules end to end: the property names a
+	# method, one key is a complete cue rather than a static pose, and sampling
+	# yields nothing by design. Running them through the property checks below
+	# reports four healthy tracks as broken.
+	if track.is_trigger():
+		_report_trigger(track, node, keys)
+		return
+
 	if node.get_indexed(NodePath(track.property)) == null:
 		_flag("'%s' has no property '%s'." % [node.name, track.property])
 		return

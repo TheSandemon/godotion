@@ -369,9 +369,11 @@ func _draw_tracks(font: Font, fsize: int, text_col: Color, line_col: Color) -> v
 			accent = Color(accent, 0.35)
 		var mid := y + ROW_H * 0.5
 
-		# Span bar between the first and last key, in timeline space.
+		# Span bar between the first and last key, in timeline space. Trigger
+		# tracks get none: nothing is interpolated between two cues, and a bar
+		# joining them would claim otherwise.
 		var track_keys := track.get_valid_keys()
-		if track_keys.size() > 1:
+		if track_keys.size() > 1 and not track.is_trigger():
 			var x0 := time_to_x(track_keys[0].time + track.time_offset)
 			var x1 := time_to_x(track_keys[track_keys.size() - 1].time + track.time_offset)
 			var from_x := maxf(x0, GUTTER_W)
@@ -383,7 +385,10 @@ func _draw_tracks(font: Font, fsize: int, text_col: Color, line_col: Color) -> v
 			var x := time_to_x(key.time + track.time_offset)
 			if x < GUTTER_W - KEY_RADIUS or x > size.x + KEY_RADIUS:
 				continue
-			_draw_key(Vector2(x, mid), accent, view.is_selected(key), key.interp)
+			if track.is_trigger():
+				_draw_trigger_key(Vector2(x, mid), accent, view.is_selected(key))
+			else:
+				_draw_key(Vector2(x, mid), accent, view.is_selected(key), key.interp)
 
 		# Drop indicator while reordering rows. A target one past the last row
 		# means "drop at the end", drawn on that row's bottom edge.
@@ -392,6 +397,23 @@ func _draw_tracks(font: Font, fsize: int, text_col: Color, line_col: Color) -> v
 				draw_line(Vector2(0, y), Vector2(size.x, y), Color(1, 1, 1, 0.7), 2.0)
 			elif _drag_row_to == track_rows.size() and i == track_rows.size() - 1:
 				draw_line(Vector2(0, y + ROW_H), Vector2(size.x, y + ROW_H), Color(1, 1, 1, 0.7), 2.0)
+
+
+## A cue, not a pose. Drawn as a stem with a pennant so it cannot be mistaken
+## for any of the interpolation glyphs below — a trigger key has no
+## interpolation to encode, and reading one as "linear" would be misleading.
+func _draw_trigger_key(center: Vector2, accent: Color, selected: bool) -> void:
+	var r := KEY_RADIUS
+	var outline_col := Color(1, 1, 1, 0.95) if selected else Color(0, 0, 0, 0.6)
+	draw_line(center + Vector2(0, -r), center + Vector2(0, r), accent, 2.0)
+	var points := PackedVector2Array([
+		center + Vector2(0, -r), center + Vector2(r * 1.4, -r * 0.45),
+		center + Vector2(0, 0.1 * r),
+	])
+	draw_colored_polygon(points, accent)
+	var outline := points.duplicate()
+	outline.append(points[0])
+	draw_polyline(outline, outline_col, 1.5)
 
 
 ## Key glyphs encode interpolation, so the mode is readable without clicking:

@@ -14,7 +14,7 @@ const KeyClipboard := preload("res://addons/godotion/editor/key_clipboard.gd")
 const GodotionTheme := preload("res://addons/godotion/editor/godotion_theme.gd")
 
 ## Context-menu ids for the track gutter.
-enum TrackMenu { DELETE, DUPLICATE, OFFSET, SELECT_KEYS, CLEAR_KEYS }
+enum TrackMenu { DELETE, DUPLICATE, OFFSET, SELECT_KEYS, CLEAR_KEYS, ADD_CUE }
 
 ## How close a selected key must sit to the playhead to absorb an auto-key.
 const AUTOKEY_EPSILON := 0.0005
@@ -339,6 +339,12 @@ func _build_dialogs() -> void:
 	add_child(_add_dialog)
 
 	_track_menu = PopupMenu.new()
+	# Trigger rows only, and hidden otherwise. It exists because the Key button
+	# cannot reach an empty trigger track: Key acts on the selection, selection
+	# is made of keys, and a track with no keys has none to select — a closed
+	# loop with no exit, which is exactly the shape of the re-keying bug this
+	# panel already had once.
+	_track_menu.add_item("Add Cue at Playhead", TrackMenu.ADD_CUE)
 	_track_menu.add_item("Select Keys", TrackMenu.SELECT_KEYS)
 	_track_menu.add_item("Set Time Offset…", TrackMenu.OFFSET)
 	_track_menu.add_separator()
@@ -647,6 +653,11 @@ func _snapshot_autokey() -> void:
 func _read_track_value(root: Node, track: MotionTrack) -> Variant:
 	if track.property.is_empty():
 		return null
+	# A trigger names a method. There is no pose to read, so every value-reading
+	# path — the Key button, the auto-key baseline, the toolbar readout — has to
+	# treat it as "no opinion" rather than reading a property that isn't there.
+	if track.is_trigger():
+		return null
 	var node: Node = root if track.node_path.is_empty() else root.get_node_or_null(track.node_path)
 	if node == null:
 		return null
@@ -803,8 +814,24 @@ func _on_key_pressed() -> void:
 	var old_values: Array = []
 	var new_values: Array = []
 
+	var selected := _view.selected_tracks()
 	for track in _timeline.get_valid_tracks():
 		if not track.enabled or track.locked or track.property.is_empty():
+			continue
+		if track.is_trigger():
+			# A cue has no pose to read, so "key every track" cannot apply — one
+			# press would otherwise drop a simultaneous cue on every trigger
+			# track in the timeline. Only selected trigger rows receive one.
+			if not selected.has(track):
+				continue
+			var cue_time := time - track.time_offset
+			if track.find_key_at(cue_time) != null:
+				continue
+			var cue := MotionKey.new()
+			cue.time = maxf(0.0, cue_time)
+			cue.interp = MotionKey.Interp.CONSTANT
+			created.append(cue)
+			owners.append(track)
 			continue
 		var value: Variant = _read_track_value(root, track)
 		if value == null:
@@ -1078,6 +1105,10 @@ func _on_loop_region_changed(start: float, end: float) -> void:
 
 func _on_track_context(track: MotionTrack, at: Vector2) -> void:
 	_menu_track = track
+	var cue_index := _track_menu.get_item_index(TrackMenu.ADD_CUE)
+	if cue_index >= 0:
+		_track_menu.set_item_disabled(cue_index, not track.is_trigger())
+		_track_menu.set_item_hidden(cue_index, not track.is_trigger())
 	_track_menu.position = Vector2i(_canvas.get_screen_position() + at)
 	_track_menu.reset_size()
 	_track_menu.popup()
@@ -1087,6 +1118,8 @@ func _on_track_menu(id: int) -> void:
 	if _menu_track == null or _timeline == null:
 		return
 	match id:
+		TrackMenu.ADD_CUE:
+			_add_cue(_menu_track)
 		TrackMenu.SELECT_KEYS:
 			var entries: Array[Dictionary] = []
 			for key in _menu_track.get_valid_keys():
@@ -1119,6 +1152,31 @@ func _on_track_menu(id: int) -> void:
 			_view.prune()
 	_refresh_controls()
 	_canvas.queue_redraw()
+
+
+## Drops a cue on [param track] at the snapped playhead, undoably. Shared by the
+## context menu and by the Key button's trigger branch so the two cannot drift.
+func _add_cue(track: MotionTrack) -> bool:
+	if track == null or _timeline == null or not track.is_trigger():
+		return false
+	if track.locked:
+		_status("'%s' is locked." % track.get_display_name(), true)
+		return false
+	var time: float = _timeline.snap_to_frame(_view.playhead) - track.time_offset
+	if track.find_key_at(time) != null:
+		_status("There is already a cue at that time.", true)
+		return false
+	var cue := MotionKey.new()
+	cue.time = maxf(0.0, time)
+	# Nothing is interpolated out of a cue, and CONSTANT is the interpolation
+	# that says so — it also keeps the dope sheet's glyph honest if the track is
+	# ever switched back to PROPERTY mode.
+	cue.interp = MotionKey.Interp.CONSTANT
+	undo_redo.create_action("Godotion: Add Cue")
+	undo_redo.add_do_method(track, "add_key", cue)
+	undo_redo.add_undo_method(track, "remove_key", cue)
+	undo_redo.commit_action()
+	return true
 
 
 func _on_offset_confirmed() -> void:
@@ -1165,22 +1223,27 @@ func _on_add_track_pressed() -> void:
 	_add_dialog.open(root, _player, preselected)
 
 
-func _on_tracks_requested(nodes: Array, property: String) -> void:
+func _on_tracks_requested(nodes: Array, property: String, mode: int) -> void:
 	var root := _resolve_root()
 	if root == null or _timeline == null:
 		return
+	var trigger := mode == MotionTrack.Mode.TRIGGER
 	var new_tracks: Array[MotionTrack] = []
 	var skipped := PackedStringArray()
 	for node in nodes:
-		# With a multi-node selection the property list comes from the first
-		# node, so the others may not have it.
-		if (node as Node).get_indexed(NodePath(property)) == null:
+		# With a multi-node selection the list comes from the first node, so the
+		# others may not have it. A trigger names a method, not a property, so
+		# the two modes need different existence checks.
+		var present := (node as Node).has_method(property) if trigger \
+			else (node as Node).get_indexed(NodePath(property)) != null
+		if not present:
 			skipped.append((node as Node).name)
 			continue
 		var path := root.get_path_to(node)
 		if _timeline.find_track(path, property) != null:
 			continue
 		var track := MotionTrack.new()
+		track.mode = mode as MotionTrack.Mode
 		track.node_path = path
 		track.property = property
 		new_tracks.append(track)
@@ -1188,8 +1251,9 @@ func _on_tracks_requested(nodes: Array, property: String) -> void:
 	if not skipped.is_empty():
 		# A push_warning goes to the Output dock, which most users never have
 		# open — say it where they are looking.
-		push_warning("Godotion: skipped %s — no '%s' property." % [", ".join(skipped), property])
-		_status("Skipped %s — no '%s' property." % [", ".join(skipped), property], true)
+		var noun := "method" if trigger else "property"
+		push_warning("Godotion: skipped %s — no '%s' %s." % [", ".join(skipped), property, noun])
+		_status("Skipped %s — no '%s' %s." % [", ".join(skipped), property, noun], true)
 	if new_tracks.is_empty():
 		return
 	undo_redo.create_action("Godotion: Add Track")
