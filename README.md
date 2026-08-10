@@ -6,8 +6,8 @@ Scene nodes become tracks. Each track drives one property of one node, keyed on
 a drawn timeline that sits in the editor's bottom panel and borrows the editor's
 own icons and theme so it reads as part of Godot rather than bolted onto it.
 
-> **Status: v1.2.0.** Verified on **Godot 4.7-stable**: clean import, plugin
-> loads, **333 headless assertions** over the runtime core, and **58 assertions
+> **Status: v1.2.1.** Verified on **Godot 4.7-stable**: clean import, plugin
+> loads, **333 headless assertions** over the runtime core, and **67 assertions
 > driven against a live editor** covering keying, re-keying, auto-key arming,
 > the clipboard, track reordering, locking, markers, the loop region, the curve
 > editor and trigger tracks. Both suites run in CI on every push.
@@ -224,8 +224,9 @@ Cues fire **once**, on the crossing:
   cue you scrubbed past is what makes a timeline with sound on it unusable.
 - Under `LOOP`, wrapping flushes the rest of the cycle and then opens the next.
   `PING_PONG` reverses rather than wraps, so backwards movement there is silent.
-- `MotionPlayer.fire_triggers_in_editor` is **off** by default. Turn it on to
-  audition cue placement; leave it off to author against a quiet timeline.
+- Pressing **Play** in the panel sounds cues for the duration of the preview.
+  Scrubbing does not — set `MotionPlayer.fire_triggers_in_editor` to fire while
+  dragging the playhead too, at the cost of a burst of one-shots per drag.
 
 Because the Key button acts on the selection and a selection is made of keys, an
 empty trigger track cannot be reached that way. Right-click the row and choose

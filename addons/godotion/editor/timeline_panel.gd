@@ -128,8 +128,14 @@ func _status(message: String, error: bool = false) -> void:
 # -- construction -------------------------------------------------------------
 
 func _build_toolbar() -> void:
-	var bar := HBoxContainer.new()
-	bar.add_theme_constant_override("separation", 4)
+	# HFlowContainer, not HBoxContainer. An HBox reports the *sum* of its
+	# children as its minimum width, and a bottom panel's minimum width
+	# propagates up to the editor's dock splitter — so two full toolbars of
+	# buttons made the whole editor wider than the screen and pushed the
+	# right-hand docks off the edge. A flow container's minimum is its widest
+	# single child, so the toolbar wraps onto a second line instead.
+	var bar := HFlowContainer.new()
+	bar.add_theme_constant_override("h_separation", 4)
 	add_child(bar)
 
 	_make_button(bar, "|<", &"", "Go to start.").pressed.connect(_on_go_start)
@@ -212,8 +218,8 @@ func _build_toolbar() -> void:
 	_region_button.toggle_mode = true
 	_region_button.toggled.connect(_on_region_toggled)
 
-	var bar2 := HBoxContainer.new()
-	bar2.add_theme_constant_override("separation", 4)
+	var bar2 := HFlowContainer.new()
+	bar2.add_theme_constant_override("h_separation", 4)
 	add_child(bar2)
 
 	bar2.add_child(_make_label("Duration"))
@@ -251,29 +257,23 @@ func _build_toolbar() -> void:
 		_curve.filter_text = t)
 	bar2.add_child(_filter_edit)
 
-	_time_label = Label.new()
-	_time_label.custom_minimum_size.x = 108
-	bar2.add_child(_time_label)
+	_time_label = _make_readout(bar2, 108)
 
 	bar2.add_child(VSeparator.new())
-	_key_label = Label.new()
-	_key_label.custom_minimum_size.x = 300
+	_key_label = _make_readout(bar2, 300)
 	_key_label.add_theme_color_override("font_color", Color("ffd166"))
 	_key_label.tooltip_text = "The selected key: property, value, time and interpolation. '● REC' means it sits at the playhead and will absorb viewport moves."
-	bar2.add_child(_key_label)
 
 	bar2.add_child(VSeparator.new())
-	_status_label = Label.new()
+	_status_label = _make_readout(bar2, 0)
 	_status_label.add_theme_color_override("font_color", Color("8fd694"))
-	bar2.add_child(_status_label)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bar2.add_child(spacer)
 
-	_title_label = Label.new()
+	_title_label = _make_readout(bar2, 0)
 	_title_label.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
-	bar2.add_child(_title_label)
 
 	_save_button = _make_button(bar2, "Save", &"Save", "Write the timeline resource to disk.")
 	_save_button.pressed.connect(_on_save_pressed)
@@ -298,6 +298,25 @@ func _make_label(text: String) -> Label:
 	var label := Label.new()
 	label.text = text
 	label.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
+	return label
+
+
+## A toolbar readout whose text length cannot widen the panel.
+##
+## A plain [Label] reports its full untruncated text as its minimum width, an
+## [HBoxContainer] sums its children's minimums, and a bottom panel's minimum
+## width propagates all the way up to the editor's dock splitter. So a timeline
+## with a long name and a long resource path — `_title_label` shows both —
+## silently forced the whole editor wider than the screen and pushed the
+## right-hand docks off the edge. Trimming with an ellipsis drops the minimum to
+## whatever is asked for here instead.
+func _make_readout(parent: Control, min_width: int) -> Label:
+	var label := Label.new()
+	label.custom_minimum_size.x = min_width
+	label.clip_text = true
+	label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	label.mouse_filter = Control.MOUSE_FILTER_PASS
+	parent.add_child(label)
 	return label
 
 
@@ -383,6 +402,11 @@ func _build_dialogs() -> void:
 # -- external API -------------------------------------------------------------
 
 func edit_player(player: MotionPlayer) -> void:
+	# Stop the preview before swapping. Otherwise the outgoing player keeps its
+	# triggers armed forever — nothing else would ever disarm it — and scrubbing
+	# a different timeline would fire cues on a node the panel no longer shows.
+	if _previewing:
+		_set_previewing(false)
 	_player = player
 	set_timeline(player.timeline if player != null else null)
 	_bind_root()
@@ -581,6 +605,11 @@ func _preview_speed() -> float:
 
 func _set_previewing(on: bool) -> void:
 	_previewing = on
+	# Arm the player's trigger tracks for the duration of the preview. Without
+	# this a timeline's sound cues are audible only in a running game, and
+	# pressing Play in the panel looks exactly like broken audio.
+	if _player != null and is_instance_valid(_player):
+		_player.set_editor_triggers_armed(on, _view.playhead)
 	_refresh_controls()
 
 

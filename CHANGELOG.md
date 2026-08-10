@@ -4,6 +4,48 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] — 2026-08-09
+
+Two bugs reported against the 1.2.0 demo, both in the editor layer. The editor
+probe is 67 assertions (was 58); both fixes were confirmed caught by it.
+
+### Fixed
+
+- **The bottom panel pushed the editor's docks off the screen.** An
+  `HBoxContainer` reports the *sum* of its children as its minimum width, a
+  bottom panel's minimum width propagates up to the editor's dock splitter, and
+  the two toolbars together demanded **1666px**. On any display narrower than
+  that, the right-hand dock column — the inspector — was shoved off the edge,
+  maximised or not.
+
+  Present since v1.0 and invisible until now: it only bites when the toolbar is
+  wider than the screen, and the readouts that tipped it over are sized by user
+  data. `_title_label` shows a timeline's name *and* its resource path, and a
+  plain `Label` reports its full untruncated text as its minimum width.
+
+  The toolbars are now `HFlowContainer`s — minimum width is the widest single
+  child rather than the sum, so they wrap onto a second line when the panel is
+  narrow — and the four readouts trim with an ellipsis instead of growing.
+  Panel minimum width is **1666px → 480px**, and the editor's dock splitter
+  dropped from 2072px to 1047px, the remainder being Godot's own built-in docks.
+- **Editor playback did not fire trigger tracks.** `fire_triggers_in_editor`
+  gated *all* editor firing, so pressing Play in the panel silently dropped
+  every cue — indistinguishable from broken audio, and exactly how the peregrine
+  demo's nine sound cues read.
+
+  Playback and scrubbing are now distinguished, as in any NLE. Play arms
+  triggers for the duration of the preview via
+  `MotionPlayer.set_editor_triggers_armed()`; Pause disarms them. The window
+  opens just behind the resume position, so playing from exactly a cue sounds it
+  without reaching back over cues deliberately scrubbed past.
+
+  `fire_triggers_in_editor` now means only "fire while *scrubbing* too" and
+  stays off by default — a dope sheet full of cues still should not turn a drag
+  of the playhead into a burst of overlapping one-shots.
+- Switching the panel to a different `MotionPlayer` mid-preview left the
+  outgoing player's triggers armed, with nothing that would ever disarm them.
+  `edit_player()` now stops the preview first.
+
 ## [1.2.0] — 2026-08-09
 
 Trigger tracks, and a second demo large enough to prove the plugin can carry a

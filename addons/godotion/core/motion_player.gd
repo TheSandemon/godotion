@@ -45,15 +45,24 @@ signal trigger_fired(track: MotionTrack, key: MotionKey)
 ## Apply values while stopped too. Useful for scrub-driven scenes.
 @export var apply_when_stopped: bool = true
 
-## Whether trigger tracks fire while the editor is scrubbing.
+## Whether trigger tracks fire while the editor is *scrubbing*.
 ##
 ## Off by default, and deliberately so: a dope sheet full of sound cues turns
-## every drag of the playhead into a burst of overlapping one-shots. Turn it on
-## to audition cue placement, off to author against it.
+## every drag of the playhead into a burst of overlapping one-shots.
+##
+## This does not gate editor *playback*. Pressing Play in the Godotion panel
+## arms triggers for the duration of the preview regardless — a preview that
+## silently drops every cue is indistinguishable from broken audio, which is
+## exactly how this read the first time someone pressed Play on a timeline with
+## nine sound cues on it. See [method set_editor_triggers_armed].
 @export var fire_triggers_in_editor: bool = false
 
 var _time: float = 0.0
 var _playing: bool = false
+## Set by the editor panel while its preview is rolling. Deliberately not
+## exported: this is transport state, not scene data, and persisting it would
+## silently arm scrubbing in the next session.
+var _editor_triggers_armed: bool = false
 ## Timeline position the trigger tracks have already been evaluated up to.
 ## Negative so that a key at exactly 0.0 is still inside the first half-open
 ## window and fires on the opening frame.
@@ -195,10 +204,23 @@ func apply_at(time: float) -> void:
 const WRAP_EPSILON := 0.000001
 
 
+## Arms or disarms trigger firing for an editor preview.
+##
+## Called by the Godotion panel around its Play/Pause, so a preview sounds its
+## cues while a scrub stays silent. [param from_time] is the position playback
+## resumes at; the window opens just behind it, so a cue sitting exactly on the
+## playhead sounds when you press Play on it — matching what [method play] does
+## at runtime — without reaching back over cues you deliberately scrubbed past.
+func set_editor_triggers_armed(armed: bool, from_time: float = -1.0) -> void:
+	_editor_triggers_armed = armed
+	if armed:
+		_fired_through = (from_time if from_time >= 0.0 else _fired_through) - WRAP_EPSILON
+
+
 ## Fires every trigger key between [member _fired_through] and [param local_time],
 ## then closes the window on the new position.
 func _advance_triggers(root: Node, local_time: float) -> void:
-	if Engine.is_editor_hint() and not fire_triggers_in_editor:
+	if Engine.is_editor_hint() and not (fire_triggers_in_editor or _editor_triggers_armed):
 		_fired_through = local_time
 		return
 	if local_time > _fired_through:

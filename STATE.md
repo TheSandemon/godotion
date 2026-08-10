@@ -332,6 +332,44 @@ driven off the trigger cue times drops in later.
 (the dummy rasteriser produces no image); an exporter will have the same
 constraint.
 
+## 2026-08-09 — v1.2.1, two editor-layer bugs from the demo
+
+Both reported by the user against the 1.2.0 peregrine demo. Details in
+`CHANGELOG.md`; what matters next time is below.
+
+**A bottom panel's minimum width reaches the editor's dock splitter.** The two
+toolbars were `HBoxContainer`s, which report the *sum* of their children, and
+together demanded 1666px — so on any narrower display the inspector dock was
+pushed off the screen entirely. The symptom names the wrong culprit: it looks
+like an inspector problem, and the inspector's own minimum was 198px.
+
+Diagnosed by throwing a temporary `EditorPlugin` into `addons/_widthprobe/` that
+opened the scene and walked `EditorInterface.get_base_control()` printing
+`get_combined_minimum_size().x` per control. That technique is worth repeating
+for any "the editor layout is wrong" report — it took one run to go from four
+wrong theories to the exact node. Deleted afterwards, as with the original
+Godotion probe.
+
+Fixed with `HFlowContainer` (minimum is the widest child, so toolbars wrap) plus
+ellipsis-trimming readouts. **A plain `Label` reports its full untruncated text
+as minimum width** — any Label in an editor toolbar showing user data needs
+`clip_text` and `text_overrun_behavior`, or user data sets your panel's width.
+Now 480px, asserted in the probe against a 700px ceiling and against a
+450-character timeline name.
+
+**Editor preview did not fire triggers.** `fire_triggers_in_editor` gated all
+editor firing, so Play dropped every cue — which reads as broken audio, not as a
+setting. Playback and scrubbing are now separate: `set_editor_triggers_armed()`
+is called from the panel's `_set_previewing()`, the one funnel both Play/Pause
+and the auto-stop-at-end path already went through. The export now means only
+"fire while scrubbing too".
+
+Worth remembering: the runtime path was correct the whole time, and an
+instrumented headless run confirmed all nine cues firing on the right beats
+before any code changed. **Verify which side of the editor/runtime split a bug
+is on before touching either** — the scene data, the WAV levels and the firing
+logic were all fine, and the entire bug was one boolean in the editor gate.
+
 ### Next session should
 
 1. **Drive the panel by hand in a real editor.** Still the outstanding item, and

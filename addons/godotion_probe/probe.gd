@@ -94,6 +94,7 @@ func _run() -> bool:
 	_probe_markers_and_region()
 	_probe_curve_view()
 	_probe_trigger_tracks()
+	_probe_panel_width()
 	_probe_undo()
 
 	print("")
@@ -476,8 +477,64 @@ func _probe_trigger_tracks() -> void:
 	_panel._canvas.queue_redraw()
 	_check(_panel._canvas.rows().has(track), "the trigger track appears as a row")
 
+	# Editor playback must sound its cues. Scrubbing must not. Getting this
+	# backwards is what made the peregrine demo's nine sound cues silent in the
+	# editor, which is indistinguishable from broken audio.
+	var fires: Array = []
+	_player.trigger_fired.connect(func(_t: MotionTrack, _k: MotionKey) -> void: fires.append(null))
+	_check(not _player.fire_triggers_in_editor, "scrubbing stays silent by default")
+
+	_set_playhead(0.0)
+	_set_playhead(1.5)
+	_check(fires.is_empty(), "scrubbing across a cue fires nothing")
+
+	_panel._set_previewing(true)
+	_check(_player._editor_triggers_armed, "pressing Play arms triggers")
+	_set_playhead(0.0)
+	_set_playhead(1.5)
+	_check(fires.size() == 1, "and the preview then sounds the cue it crosses")
+
+	_panel._set_previewing(false)
+	_check(not _player._editor_triggers_armed, "pausing disarms them again")
+	fires.clear()
+	_set_playhead(0.0)
+	_set_playhead(1.5)
+	_check(fires.is_empty(), "so scrubbing after a preview is silent again")
+
+	# Play from exactly a cue must sound it — the window opens just behind the
+	# resume position, matching what play() does at runtime.
+	fires.clear()
+	_set_playhead(1.0)
+	_panel._set_previewing(true)
+	_panel._apply_preview()
+	_check(fires.size() == 1, "playing from exactly a cue sounds it")
+	_panel._set_previewing(false)
+
 	_timeline().remove_track(track)
 	speaker.free()
+
+
+## The bottom panel's minimum width propagates all the way to the editor's dock
+## splitter, so an over-wide toolbar pushes the right-hand docks off the screen
+## — silently, and only on machines narrower than the toolbar. It went unnoticed
+## through v1.0 and v1.1 for exactly that reason, and surfaced only when a
+## timeline with a long name and a long resource path made the readouts wide
+## enough to break a 1080p editor. Assert it rather than trusting a look.
+func _probe_panel_width() -> void:
+	var width := _panel.get_combined_minimum_size().x
+	# 700px leaves the scene tree and inspector room on a 1366px laptop, which
+	# is the narrowest display worth supporting.
+	_check(width <= 700.0, "the panel's minimum width stays modest (got %.0f)" % width)
+
+	# The readouts are the unbounded part: their text length is user data. Set
+	# an absurd one and confirm it changes nothing.
+	var before := _panel.get_combined_minimum_size().x
+	_timeline().timeline_name = "A timeline name long enough to have broken this: " + "x".repeat(400)
+	_panel._refresh_controls()
+	var after := _panel.get_combined_minimum_size().x
+	_check(is_equal_approx(before, after),
+		"a 450-character timeline name does not widen the panel (%.0f -> %.0f)" % [before, after])
+	_timeline().timeline_name = "Probe"
 
 
 func _probe_undo() -> void:

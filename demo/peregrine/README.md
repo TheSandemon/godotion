@@ -39,8 +39,9 @@ the curve view and drag the bezier handles.
 
 **Sound** — the nine pink rows are trigger tracks. Each fires `play()` on an
 `AudioStreamPlayer` as the playhead crosses its cue. Drag a cue to re-time it;
-right-click a row → **Add Cue at Playhead** to add one. Turn on
-`fire_triggers_in_editor` on the MotionPlayer to hear them while scrubbing.
+right-click a row → **Add Cue at Playhead** to add one. Pressing **Play** in the
+panel sounds them; scrubbing stays silent unless you turn on
+`fire_triggers_in_editor` on the MotionPlayer.
 
 **Which streams play** — `Card Data → Audio`. Twelve cues ship in
 `assets/audio/`; the defaults use six of them, and the rest are alternates.
