@@ -32,6 +32,10 @@ Canonical handoff file. Append a dated entry when concluding a work session.
   correct by default. Firing lives in `collect_triggers()` on the track — a
   half-open `(from, to]` window — not in the player, so it stays testable
   headlessly.
+- `project.godot` must keep its `[display]` block at the composition size
+  (1920×1080, `canvas_items` + `keep`). The demos lay out absolutely, so there
+  is no anchor to rescue a mismatched frame: a wrong viewport size silently
+  crops rather than scales, and it also mis-sizes the editor's 2D frame rect.
 - `demo/peregrine/` has no `Container` nodes anywhere, on purpose. Containers
   overwrite `position` every layout pass and would silently kill the tracks that
   drive it. Do not "tidy" the absolute positioning into a VBox.
@@ -389,3 +393,47 @@ logic were all fine, and the entire bug was one boolean in the editor gate.
    a large timeline open, that poll is the first thing to look at. The other
    per-frame costs (row lists, curve value ranges, active-track lists, the
    player's property probe) were all cached in v1.1.0.
+
+## 2026-08-09 — v1.2.2, the viewport and a menu crash
+
+Reported as "the scene doesn't look right when I play it, and the Godotion
+preview shows things outside the frame." Both were true, and neither was an
+animation bug.
+
+**The project had no `[display]` section.** Godot's defaults are a 1152×648
+viewport with stretch `disabled`, and `peregrine.tscn` is a `Control` at
+`anchors_preset = 0` sized 1920×1080 with everything under it absolutely
+positioned. So F6 rendered the top-left 1152×648 pixels at 1:1 — cropped, not
+scaled — and the editor's blue 2D frame rect, drawn from the same setting, was
+outlining a box the scene was never designed against. Fixed by declaring a
+1920×1080 viewport, a 1280×720 window override and `canvas_items` / `keep`.
+
+Worth remembering: **check `[display]` before believing anything about how a
+scene looks.** Four different things — the running window, the editor frame
+rect, the panel preview and a future export — all read from that one block, and
+with absolute layout a mismatch is invisible as a *cause* and obvious as a
+*symptom*. The scene was correct the entire time.
+
+**`PopupMenu.set_item_hidden()` does not exist**, and the track context menu
+called it on every right-click. Neither does `move_item()` — that was the first
+replacement attempted and it failed the same way, so hiding *and* reordering are
+both off the table. The menu is now rebuilt by `_build_track_menu(with_cue)` on
+open. `id_pressed` is connected to the menu, not per-item, so `clear()` is safe.
+
+Both fixes verified headlessly against 4.7: the display settings by reading them
+back through `ProjectSettings`, the menu by exercising the rebuild across a
+value/value/trigger/trigger/value sequence and asserting the cue entry's index.
+`test_core.gd` is 333 passed, 0 failed. Note that `--script` needs a prior
+`--headless --import` in a fresh worktree, or every `class_name` fails to
+resolve and the suite reports hundreds of bogus parse errors.
+
+### Next session should
+
+1. **Clip the Godotion panel preview to the frame rect.** Still outstanding, and
+   now the visible discrepancy: F6 correctly hides off-frame elements (slide-in
+   start positions, scrim overflow) and the panel still shows them.
+2. Everything from the v1.2.1 list is unchanged — driving the panel by hand in a
+   real editor remains the item no automated pass can reach.
+3. `addons/godotion/plugin.cfg` still says `version="1.1.0"`. It has not been
+   bumped since, and was left alone here rather than drive-by edited; decide
+   whether it should track the changelog or be removed as a version source.

@@ -358,18 +358,7 @@ func _build_dialogs() -> void:
 	add_child(_add_dialog)
 
 	_track_menu = PopupMenu.new()
-	# Trigger rows only, and hidden otherwise. It exists because the Key button
-	# cannot reach an empty trigger track: Key acts on the selection, selection
-	# is made of keys, and a track with no keys has none to select — a closed
-	# loop with no exit, which is exactly the shape of the re-keying bug this
-	# panel already had once.
-	_track_menu.add_item("Add Cue at Playhead", TrackMenu.ADD_CUE)
-	_track_menu.add_item("Select Keys", TrackMenu.SELECT_KEYS)
-	_track_menu.add_item("Set Time Offset…", TrackMenu.OFFSET)
-	_track_menu.add_separator()
-	_track_menu.add_item("Duplicate Track", TrackMenu.DUPLICATE)
-	_track_menu.add_item("Clear Keys", TrackMenu.CLEAR_KEYS)
-	_track_menu.add_item("Delete Track", TrackMenu.DELETE)
+	_build_track_menu(false)
 	_track_menu.id_pressed.connect(_on_track_menu)
 	add_child(_track_menu)
 
@@ -1132,12 +1121,27 @@ func _on_loop_region_changed(start: float, end: float) -> void:
 
 # -- track context menu -------------------------------------------------------
 
+# PopupMenu can neither hide nor reorder an item, so the menu is rebuilt each
+# time it opens. `with_cue` gates the trigger-only first entry, which exists
+# because the Key button cannot reach an empty trigger track: Key acts on the
+# selection, selection is made of keys, and a track with no keys has none to
+# select — a closed loop with no exit, which is exactly the shape of the
+# re-keying bug this panel already had once.
+func _build_track_menu(with_cue: bool) -> void:
+	_track_menu.clear()
+	if with_cue:
+		_track_menu.add_item("Add Cue at Playhead", TrackMenu.ADD_CUE)
+	_track_menu.add_item("Select Keys", TrackMenu.SELECT_KEYS)
+	_track_menu.add_item("Set Time Offset…", TrackMenu.OFFSET)
+	_track_menu.add_separator()
+	_track_menu.add_item("Duplicate Track", TrackMenu.DUPLICATE)
+	_track_menu.add_item("Clear Keys", TrackMenu.CLEAR_KEYS)
+	_track_menu.add_item("Delete Track", TrackMenu.DELETE)
+
+
 func _on_track_context(track: MotionTrack, at: Vector2) -> void:
 	_menu_track = track
-	var cue_index := _track_menu.get_item_index(TrackMenu.ADD_CUE)
-	if cue_index >= 0:
-		_track_menu.set_item_disabled(cue_index, not track.is_trigger())
-		_track_menu.set_item_hidden(cue_index, not track.is_trigger())
+	_build_track_menu(track.is_trigger())
 	_track_menu.position = Vector2i(_canvas.get_screen_position() + at)
 	_track_menu.reset_size()
 	_track_menu.popup()

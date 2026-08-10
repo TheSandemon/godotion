@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] — 2026-08-09
+
+### Fixed
+
+- **Running a scene did not show what the scene actually is.** `project.godot`
+  had no `[display]` section at all, so Godot's defaults applied: a 1152×648
+  viewport with stretch mode `disabled`. The peregrine demo is a `Control` at
+  `anchors_preset = 0` with `offset_right = 1920`, `offset_bottom = 1080`, and
+  everything under it is absolutely positioned for that frame — so F5/F6 showed
+  the top-left 1152×648 pixels of a 1920×1080 composition at 1:1. Cropped, not
+  scaled.
+
+  The project now declares a 1920×1080 viewport with a 1280×720 window override
+  and `canvas_items` / `keep` stretch, so the whole frame scales to the window
+  and letterboxes rather than cropping. This also fixes the editor's 2D frame
+  rect, which is drawn from `viewport_width`/`height` and was outlining the
+  wrong box — anything spilling past it is now genuinely off-frame — and it is
+  what an export will render at.
+
+  A composition-sized viewport is not optional for this kind of project: with
+  absolute layout there is no anchor to rescue a mismatched frame.
+- **Opening a track's context menu threw.** `PopupMenu` has no
+  `set_item_hidden()`, and the trigger-only "Add Cue at Playhead" entry was
+  calling it on every right-click. It has no `move_item()` either, so hiding and
+  reordering are both unavailable — the menu is now rebuilt from
+  `_build_track_menu(with_cue)` each time it opens, and the cue entry is simply
+  not added for value tracks. `id_pressed` is connected to the menu rather than
+  per-item, so `clear()` leaves it intact.
+
 ## [1.2.1] — 2026-08-09
 
 Two bugs reported against the 1.2.0 demo, both in the editor layer. The editor
